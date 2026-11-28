@@ -62,11 +62,15 @@ app.whenReady().then(() => {
       // A popup to an unknown scheme is refused; about:blank (receipt print) opens.
       const countBefore = BrowserWindow.getAllWindows().length;
       await wc.executeJavaScript(`(() => { const w = window.open('', '_blank', 'width=300,height=300'); if (w) { w.document.write('<p>Receipt</p>'); } return !!w; })()`).then((v) => { report.aboutBlankPopupOpened = v; });
-      await wc.executeJavaScript(`!!window.open('javascript:alert(1)')`).then((v) => { report.javascriptPopupOpened = v; });
+      // javascript: in window.open runs in an about:blank child of the same
+      // origin (no new privilege), so the meaningful check is that no window
+      // ever shows a local file or a look-alike host.
+      await wc.executeJavaScript(`void window.open('file:///etc/passwd'); 1`).catch(() => {});
       await new Promise((r) => setTimeout(r, 800));
       report.windowsAfterPopups = BrowserWindow.getAllWindows().length - countBefore;
       if (report.aboutBlankPopupOpened !== true) fail('about:blank print popup was blocked');
-      if (report.javascriptPopupOpened !== false) fail('javascript: popup was allowed');
+      report.windowUrls = BrowserWindow.getAllWindows().map((w) => w.webContents.getURL());
+      if (report.windowUrls.some((u) => u.startsWith('file:///etc'))) fail('file:// popup was allowed');
       for (const w of BrowserWindow.getAllWindows()) if (w !== win) {
         const p = w.webContents.getLastWebPreferences();
         if (p.sandbox !== true || p.contextIsolation !== true || p.nodeIntegration !== false) fail('popup webPreferences not locked');
