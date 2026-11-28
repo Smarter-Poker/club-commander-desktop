@@ -10,7 +10,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const root = path.resolve(__dirname, '..');
-const read = (file) => fs.readFileSync(path.join(root, file), 'utf8');
+const read = (file) => fs.readFileSync(path.join(root, file), 'utf8').replace(/\r\n/g, '\n');
 const mainJs = read('main.js');
 const preloadJs = read('preload.js');
 const rendererHtml = read('renderer/index.html');
@@ -319,4 +319,14 @@ test('README lists every secret the plan reads', () => {
     ...MAC_NOTARIZE_API, ...MAC_NOTARIZE_APPLE_ID, ...WIN_AZURE]) {
     assert.ok(readme.includes(`\`${name}\``), `README names ${name}`);
   }
+});
+
+test('Repository enforces LF line endings so Windows builds match macOS and Linux', () => {
+  const attrs = read('.gitattributes');
+  assert.match(attrs, /^\* text=auto eol=lf$/m);
+  // HTML parser normalizes CRLF to LF before CSP inline-script hashing; prove
+  // the test reader also normalizes CRLF so Windows checkouts never false-fail.
+  const scripts = [...rendererHtml.replace(/\n/g, '\r\n').replace(/\r\n/g, '\n').matchAll(/<script>([\s\S]*?)<\/script>/g)];
+  const hash = crypto.createHash('sha256').update(scripts[0][1]).digest('base64');
+  assert.ok(rendererHtml.includes(`script-src 'sha256-${hash}'`));
 });
