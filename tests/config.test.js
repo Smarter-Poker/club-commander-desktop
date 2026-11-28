@@ -195,6 +195,7 @@ test('One electron-builder configuration, and every file it names exists', () =>
   assert.match(builderYml, /artifactName: Club-Commander-\$\{version\}-\$\{arch\}\.\$\{ext\}/);
   assert.doesNotMatch(builderYml, /^[^#]*\$\{productName\}/m, 'no spaces in artifact names');
   assert.match(builderYml, /runAsNode: false/);
+  assert.doesNotMatch(builderYml, /arch:\s*\[[^\]]*\bia32\b/, 'Electron 45+ dropped win32 ia32 binaries');
   assert.match(builderYml, /NSCameraUsageDescription/);
   const plist = read('build/entitlements.mac.plist');
   assert.match(plist, /com\.apple\.security\.device\.camera/);
