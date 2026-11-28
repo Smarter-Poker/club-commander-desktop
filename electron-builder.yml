@@ -35,6 +35,19 @@ electronFuses:
   # Flipping a fuse edits the Electron binary; re-apply the ad-hoc signature
   # so an unsigned Apple Silicon build still launches.
   resetAdHocDarwinSignature: true
+  # enableEmbeddedAsarIntegrityValidation is NOT set here: it is switched on
+  # by the signing overlay (scripts/signing-plan.cjs) for a platform whose
+  # build is signed, because the integrity hash it checks is only trustworthy
+  # inside a signed binary. enableCookieEncryption stays off on purpose: it is
+  # one-way (turning it off again corrupts the cookie store and signs every
+  # user out), and on macOS its key is bound to the code signature.
+
+# Signing: this file is the unsigned default. When a platform's certificate
+# secret exists, the release workflow builds with an overlay that extends this
+# file and adds only forceCodeSigning, the asar-integrity fuse, and on macOS
+# mac.notarize and dmg.sign. See scripts/signing-plan.cjs and the README
+# section "Turn On Signing". Do not set win.publisherName here: electron-builder
+# derives it from the certificate, and an unsigned build must not carry one.
 
 # File names without spaces, so the GitHub release keeps exactly the names
 # that latest*.yml points the auto-updater at. (GitHub rewrites spaces to
@@ -54,6 +67,8 @@ mac:
   gatekeeperAssess: false
   entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.plist
+  # Off for the unsigned default; the signing overlay sets it to true when
+  # Apple notarization credentials are present.
   notarize: false
   extendInfo:
     NSCameraUsageDescription: Club Commander uses the camera to scan player IDs and membership barcodes.

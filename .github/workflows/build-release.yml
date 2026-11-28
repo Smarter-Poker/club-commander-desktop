@@ -60,13 +60,199 @@ jobs:
       - name: Run tests
         run: npm test
 
+      # Signing is decided per platform by scripts/signing-plan.cjs: a platform
+      # is signed exactly when its certificate secret exists (README "Turn On
+      # Signing"). With no secrets the build is unsigned and identical to 1.1.0.
+      # Secrets reach only this step and the build step, never the log.
+      - name: Signing Plan (${{ matrix.platform }})
+        id: plan
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          AZURE_SIGNING_PUBLISHER_NAME: ${{ secrets.AZURE_SIGNING_PUBLISHER_NAME }}
+        run: node scripts/signing-plan.cjs ${{ matrix.platform }}
+
       # --publish never: this job only builds. The release job below creates
       # ONE published release with every installer plus the latest*.yml and
       # .blockmap files electron-updater reads. (Before 1.1.0 each build job
       # also pushed a separate draft release, and the published release had
       # no latest*.yml, so installed copies never found an update.)
+      #
+      # Each credential below is empty unless the plan chose the method that
+      # uses it. Empty variables are unset before electron-builder runs, because
+      # an empty CSC_LINK makes it try to import a certificate that is not there.
       - name: Build Electron app (${{ matrix.platform }})
-        run: npm run build:${{ matrix.platform }}
+        shell: bash
+        env:
+          SIGNING_CONFIG: ${{ steps.plan.outputs.config }}
+          CSC_IDENTITY_AUTO_DISCOVERY: ${{ steps.plan.outputs.signed == 'yes' && 'true' || 'false' }}
+          CSC_LINK: ${{ steps.plan.outputs.csc_link }}
+          CSC_KEY_PASSWORD: ${{ steps.plan.outputs.method == 'developer-id' && secrets.CSC_KEY_PASSWORD || '' }}
+          APPLE_API_KEY: ${{ steps.plan.outputs.apple_api_key }}
+          APPLE_API_KEY_ID: ${{ steps.plan.outputs.notarize_method == 'api-key' && secrets.APPLE_API_KEY_ID || '' }}
+          APPLE_API_ISSUER: ${{ steps.plan.outputs.notarize_method == 'api-key' && secrets.APPLE_API_ISSUER || '' }}
+          APPLE_ID: ${{ steps.plan.outputs.notarize_method == 'apple-id' && secrets.APPLE_ID || '' }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ steps.plan.outputs.notarize_method == 'apple-id' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ steps.plan.outputs.notarize_method == 'apple-id' && secrets.APPLE_TEAM_ID || '' }}
+          WIN_CSC_LINK: ${{ steps.plan.outputs.win_csc_link }}
+          WIN_CSC_KEY_PASSWORD: ${{ steps.plan.outputs.method == 'authenticode-pfx' && secrets.WIN_CSC_KEY_PASSWORD || '' }}
+          AZURE_TENANT_ID: ${{ steps.plan.outputs.method == 'azure-trusted-signing' && secrets.AZURE_TENANT_ID || '' }}
+          AZURE_CLIENT_ID: ${{ steps.plan.outputs.method == 'azure-trusted-signing' && secrets.AZURE_CLIENT_ID || '' }}
+          AZURE_CLIENT_SECRET: ${{ steps.plan.outputs.method == 'azure-trusted-signing' && secrets.AZURE_CLIENT_SECRET || '' }}
+        run: |
+          for name in SIGNING_CONFIG CSC_LINK CSC_KEY_PASSWORD APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER \
+                      APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID WIN_CSC_LINK WIN_CSC_KEY_PASSWORD \
+                      AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET; do
+            if [ -z "${!name}" ]; then unset "$name"; fi
+          done
+          if [ -n "${SIGNING_CONFIG:-}" ]; then
+            npm run build:${{ matrix.platform }} -- --config "$SIGNING_CONFIG"
+          else
+            npm run build:${{ matrix.platform }}
+          fi
+
+      # electron-builder notarizes and staples the .app (and so the .zip the
+      # updater downloads) but not the DMG. Notarize and staple each DMG, then
+      # re-hash it into latest-mac.yml and its .blockmap.
+      - name: Notarize And Staple The DMGs
+        if: matrix.platform == 'mac' && steps.plan.outputs.notarize == 'yes'
+        shell: bash
+        env:
+          APPLE_API_KEY: ${{ steps.plan.outputs.apple_api_key }}
+          APPLE_API_KEY_ID: ${{ steps.plan.outputs.notarize_method == 'api-key' && secrets.APPLE_API_KEY_ID || '' }}
+          APPLE_API_ISSUER: ${{ steps.plan.outputs.notarize_method == 'api-key' && secrets.APPLE_API_ISSUER || '' }}
+          APPLE_ID: ${{ steps.plan.outputs.notarize_method == 'apple-id' && secrets.APPLE_ID || '' }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ steps.plan.outputs.notarize_method == 'apple-id' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ steps.plan.outputs.notarize_method == 'apple-id' && secrets.APPLE_TEAM_ID || '' }}
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.plan.outputs.notarize_method }}" = "api-key" ]; then
+            auth=(--key "$APPLE_API_KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER")
+          else
+            auth=(--apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID")
+          fi
+          names=()
+          for dmg in dist/*.dmg; do
+            xcrun notarytool submit "$dmg" "${auth[@]}" --wait --output-format json > "$RUNNER_TEMP/notary.json"
+            status=$(node -p "require(process.argv[1]).status" "$RUNNER_TEMP/notary.json")
+            echo "$(basename "$dmg"): $status"
+            if [ "$status" != "Accepted" ]; then
+              id=$(node -p "require(process.argv[1]).id" "$RUNNER_TEMP/notary.json")
+              xcrun notarytool log "$id" "${auth[@]}" || true
+              exit 1
+            fi
+            xcrun stapler staple "$dmg"
+            names+=("$(basename "$dmg")")
+          done
+          node scripts/refresh-update-info.cjs dist "${names[@]}"
+
+      - name: Verify macOS Signatures
+        id: verify_mac
+        if: matrix.platform == 'mac' && steps.plan.outputs.signed == 'yes'
+        shell: bash
+        run: |
+          set -euo pipefail
+          notarized="${{ steps.plan.outputs.notarize }}"
+          for app in dist/mac*/*.app; do
+            echo "== $app"
+            codesign --verify --deep --strict --verbose=2 "$app"
+            info=$(codesign -dv --verbose=4 "$app" 2>&1)
+            grep -q "Authority=Developer ID Application" <<<"$info" || { echo "not signed with a Developer ID Application certificate"; exit 1; }
+            grep -q "(runtime)" <<<"$info" || { echo "hardened runtime is not on"; exit 1; }
+            if [ "$notarized" = "yes" ]; then
+              spctl -a -t exec -vv "$app"
+              xcrun stapler validate "$app"
+            fi
+          done
+          for dmg in dist/*.dmg; do
+            echo "== $dmg"
+            codesign --verify --strict --verbose=2 "$dmg"
+            if [ "$notarized" = "yes" ]; then
+              xcrun stapler validate "$dmg"
+              spctl -a -t open --context context:primary-signature -vv "$dmg"
+            fi
+          done
+          # The .zip is what an installed copy downloads to update itself.
+          for zip in dist/*.zip; do
+            echo "== $zip"
+            out="$RUNNER_TEMP/zipcheck/$(basename "$zip" .zip)"
+            mkdir -p "$out"
+            ditto -x -k "$zip" "$out"
+            codesign --verify --deep --strict --verbose=2 "$out"/*.app
+            if [ "$notarized" = "yes" ]; then xcrun stapler validate "$out"/*.app; fi
+          done
+
+      - name: Verify Windows Signatures
+        id: verify_win
+        if: matrix.platform == 'win' && steps.plan.outputs.signed == 'yes'
+        shell: pwsh
+        run: |
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { Write-Error "signtool.exe not found"; exit 1 }
+          $files = @(Get-ChildItem dist\*.exe) + @(Get-ChildItem dist\win-*unpacked\*.exe)
+          if ($files.Count -eq 0) { Write-Error "no executables to verify"; exit 1 }
+          foreach ($f in $files) {
+            Write-Host "== $($f.Name)"
+            & $signtool.FullName verify /pa /v $f.FullName
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+
+      # The installed copy's app-update.yml decides whether electron-updater
+      # checks the publisher of the next update. Signed: the certificate's
+      # publisher must be in it. Unsigned: it must be absent, or an unsigned
+      # update would be refused.
+      - name: Windows Update Signature Check Matches The Build
+        if: matrix.platform == 'win'
+        shell: bash
+        run: |
+          set -euo pipefail
+          found=0
+          for yml in dist/win-*unpacked/resources/app-update.yml; do
+            found=1
+            if [ "${{ steps.plan.outputs.signed }}" = "yes" ]; then
+              grep -q '^publisherName:' "$yml" || { echo "$yml has no publisherName: signed updates would not be verified"; exit 1; }
+            else
+              if grep -q '^publisherName:' "$yml"; then echo "$yml names a publisher on an unsigned build"; exit 1; fi
+            fi
+          done
+          [ "$found" = 1 ] || { echo "no app-update.yml was produced"; exit 1; }
+
+      - name: Remove Signing Files
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/cc-signing"
+
+      - name: Signing Summary (${{ matrix.platform }})
+        if: always()
+        shell: bash
+        run: |
+          case "${{ matrix.platform }}" in mac) label=macOS;; win) label=Windows;; *) label=Linux;; esac
+          {
+            echo "### $label result"
+            echo ""
+            echo "- Signed: ${{ steps.plan.outputs.signed || 'no' }}"
+            if [ "${{ steps.plan.outputs.signed }}" = "yes" ]; then
+              echo "- Method: ${{ steps.plan.outputs.method }}"
+              echo "- Signature verification: ${{ steps.verify_mac.outcome || steps.verify_win.outcome }}"
+            fi
+            if [ "${{ matrix.platform }}" = "mac" ]; then
+              echo "- Notarized: ${{ steps.plan.outputs.notarize || 'no' }}"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
