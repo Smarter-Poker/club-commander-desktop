@@ -35,10 +35,13 @@ app.whenReady().then(() => {
         retryLabel: (document.getElementById('retry') || {}).textContent || '',
         desktop: window.clubCommanderDesktop || null,
         hasRequire: typeof require !== 'undefined',
-        hasProcess: typeof process !== 'undefined',
+        hasNodeProcess: !!(window.process && window.process.versions && window.process.versions.node),
+        hasElectronGlobals: typeof window.module !== 'undefined' || typeof window.Buffer === 'function' && typeof window.Buffer.from === 'function' && !!(window.process && window.process.binding),
         ua: navigator.userAgent,
       })`);
-      if (report.page.hasRequire || report.page.hasProcess) fail('Node globals visible to the page');
+      // A web page may define its own process.env shim (Next.js does); a real
+      // Node process has versions.node.
+      if (report.page.hasRequire || report.page.hasNodeProcess || report.page.hasElectronGlobals) fail('Node globals visible to the page');
       if (/Electron\//.test(report.page.ua)) fail('user agent still names Electron');
       const fromFile = report.url.startsWith('file:');
       if (process.env.SMOKE_EXPECT_OFFLINE === '1' && !(fromFile && report.page.offlineVisible)) fail('offline page not shown');
@@ -77,6 +80,12 @@ app.whenReady().then(() => {
       report.problems.push(String(err && err.stack || err));
     }
     console.log('SMOKE_REPORT ' + JSON.stringify(report, null, 2));
+    // Annotations are readable without access to the job log.
+    if (process.env.GITHUB_ACTIONS) {
+      const line = (s) => String(s).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+      const summary = { ok: report.ok, problems: report.problems, url: report.url, page: report.page && { offlineVisible: report.page.offlineVisible, title: report.page.title, reason: report.page.reason } };
+      console.log(`::${report.ok ? 'notice' : 'error'} title=Electron Smoke::${line(JSON.stringify(summary))}`);
+    }
     app.exit(report.ok ? 0 : 1);
   }, WAIT_MS);
 });
