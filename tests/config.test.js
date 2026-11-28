@@ -220,3 +220,103 @@ test('Release workflow ships what the auto-updater reads', () => {
   assert.match(ci, /pull_request/);
   assert.match(ci, /npm test/);
 });
+
+// Signing turns on by itself when the certificate secrets exist, and an
+// unsigned build (today) stays exactly as it was.
+test('The base configuration is the unsigned default', () => {
+  assert.match(builderYml, /^\s+hardenedRuntime: true$/m);
+  assert.match(builderYml, /^\s+notarize: false$/m);
+  assert.match(builderYml, /^\s+entitlements: build\/entitlements\.mac\.plist$/m);
+  assert.match(builderYml, /^\s+resetAdHocDarwinSignature: true$/m);
+  // These belong to the signing overlay only.
+  assert.doesNotMatch(builderYml, /^\s*enableEmbeddedAsarIntegrityValidation:/m);
+  assert.doesNotMatch(builderYml, /^\s*forceCodeSigning:/m);
+  assert.doesNotMatch(builderYml, /^\s*(?:sign|enableCookieEncryption):/m);
+  // A fixed publisherName would make an unsigned build refuse every update,
+  // and must instead come from the certificate.
+  assert.doesNotMatch(builderYml, /^\s*publisherName:/m);
+  assert.doesNotMatch(builderYml, /^\s*(?:cscLink|cscKeyPassword|certificatePassword|certificateFile):/m);
+});
+
+test('The release workflow signs only when the secret exists and verifies what it signed', () => {
+  const wf = read('.github/workflows/build-release.yml');
+  const yaml = (name) => wf.slice(wf.indexOf(`- name: ${name}`), wf.indexOf('- name:', wf.indexOf(`- name: ${name}`) + 1));
+
+  // Secrets go to the plan step, which decides from their presence.
+  const plan = yaml('Signing Plan');
+  for (const secret of ['CSC_LINK', 'APPLE_API_KEY', 'APPLE_API_KEY_ID', 'APPLE_API_ISSUER', 'APPLE_ID',
+    'APPLE_APP_SPECIFIC_PASSWORD', 'APPLE_TEAM_ID', 'WIN_CSC_LINK', 'AZURE_TENANT_ID', 'AZURE_CLIENT_ID',
+    'AZURE_CLIENT_SECRET', 'AZURE_SIGNING_ENDPOINT', 'AZURE_SIGNING_ACCOUNT', 'AZURE_SIGNING_PROFILE',
+    'AZURE_SIGNING_PUBLISHER_NAME']) {
+    assert.ok(plan.includes(`${secret}: \${{ secrets.${secret} }}`), `plan receives ${secret}`);
+  }
+  assert.match(plan, /node scripts\/signing-plan\.cjs \$\{\{ matrix\.platform \}\}/);
+
+  // The build gets a credential only when the plan chose the method using it,
+  // unsets empty ones, and uses the overlay only when there is one.
+  const build = yaml('Build Electron app');
+  assert.match(build, /CSC_KEY_PASSWORD: \$\{\{ steps\.plan\.outputs\.method == 'developer-id' && secrets\.CSC_KEY_PASSWORD \|\| '' \}\}/);
+  assert.match(build, /WIN_CSC_KEY_PASSWORD: \$\{\{ steps\.plan\.outputs\.method == 'authenticode-pfx' && secrets\.WIN_CSC_KEY_PASSWORD \|\| '' \}\}/);
+  assert.match(build, /APPLE_API_KEY_ID: \$\{\{ steps\.plan\.outputs\.notarize_method == 'api-key'/);
+  assert.match(build, /APPLE_ID: \$\{\{ steps\.plan\.outputs\.notarize_method == 'apple-id'/);
+  assert.match(build, /CSC_IDENTITY_AUTO_DISCOVERY: \$\{\{ steps\.plan\.outputs\.signed == 'yes' && 'true' \|\| 'false' \}\}/);
+  assert.match(build, /if \[ -z "\$\{!name\}" \]; then unset "\$name"; fi/);
+  assert.match(build, /npm run build:\$\{\{ matrix\.platform \}\} -- --config "\$SIGNING_CONFIG"/);
+  assert.match(build, /else\s+npm run build:\$\{\{ matrix\.platform \}\}\s+fi/);
+  // Certificates are never passed to the build as raw secrets.
+  assert.doesNotMatch(build, /secrets\.(?:CSC_LINK|WIN_CSC_LINK|APPLE_API_KEY) /);
+
+  const staple = yaml('Notarize And Staple The DMGs');
+  assert.match(staple, /if: matrix\.platform == 'mac' && steps\.plan\.outputs\.notarize == 'yes'/);
+  assert.match(staple, /xcrun notarytool submit "\$dmg" "\$\{auth\[@\]\}" --wait/);
+  assert.match(staple, /"\$status" != "Accepted"/);
+  assert.match(staple, /xcrun stapler staple "\$dmg"/);
+  assert.match(staple, /node scripts\/refresh-update-info\.cjs dist/);
+
+  const mac = yaml('Verify macOS Signatures');
+  assert.match(mac, /if: matrix\.platform == 'mac' && steps\.plan\.outputs\.signed == 'yes'/);
+  assert.match(mac, /codesign --verify --deep --strict --verbose=2 "\$app"/);
+  assert.match(mac, /Authority=Developer ID Application/);
+  assert.match(mac, /\(runtime\)/);
+  assert.match(mac, /spctl -a -t exec -vv "\$app"/);
+  assert.match(mac, /xcrun stapler validate "\$app"/);
+  assert.match(mac, /xcrun stapler validate "\$dmg"/);
+  assert.match(mac, /ditto -x -k "\$zip"/);
+
+  const win = yaml('Verify Windows Signatures');
+  assert.match(win, /if: matrix\.platform == 'win' && steps\.plan\.outputs\.signed == 'yes'/);
+  assert.match(win, /verify \/pa \/v/);
+  assert.match(win, /\$LASTEXITCODE -ne 0/);
+
+  const updater = yaml('Windows Update Signature Check Matches The Build');
+  assert.match(updater, /if: matrix\.platform == 'win'\n/);
+  assert.match(updater, /app-update\.yml/);
+  assert.match(updater, /publisherName/);
+
+  assert.match(yaml('Remove Signing Files'), /if: always\(\)[\s\S]*rm -rf "\$RUNNER_TEMP\/cc-signing"/);
+  const summary = yaml('Signing Summary');
+  assert.match(summary, /if: always\(\)/);
+  assert.match(summary, /- Signed: \$\{\{ steps\.plan\.outputs\.signed \|\| 'no' \}\}/);
+  assert.match(summary, /- Notarized:/);
+  assert.match(summary, /GITHUB_STEP_SUMMARY/);
+
+  // Order: plan, build, staple, verify, then upload.
+  const order = ['Signing Plan', 'Build Electron app', 'Notarize And Staple The DMGs', 'Verify macOS Signatures',
+    'Verify Windows Signatures', 'Windows Update Signature Check', 'Remove Signing Files', 'Signing Summary',
+    'Upload build artifacts'].map((n) => wf.indexOf(`- name: ${n}`));
+  assert.ok(order.every((at, i) => at > 0 && (i === 0 || at > order[i - 1])), `step order ${order}`);
+
+  // Never echo a secret.
+  assert.doesNotMatch(wf, /echo[^\n]*\$\{\{ secrets\./);
+  assert.doesNotMatch(wf, /echo[^\n]*\$(?:CSC_KEY_PASSWORD|WIN_CSC_KEY_PASSWORD|APPLE_APP_SPECIFIC_PASSWORD|AZURE_CLIENT_SECRET)/);
+});
+
+test('README lists every secret the plan reads', () => {
+  const readme = read('README.md');
+  assert.match(readme, /## Turn On Signing/);
+  const { MAC_NOTARIZE_API, MAC_NOTARIZE_APPLE_ID, WIN_AZURE } = require('../scripts/signing-plan.cjs');
+  for (const name of ['CSC_LINK', 'CSC_KEY_PASSWORD', 'WIN_CSC_LINK', 'WIN_CSC_KEY_PASSWORD',
+    ...MAC_NOTARIZE_API, ...MAC_NOTARIZE_APPLE_ID, ...WIN_AZURE]) {
+    assert.ok(readme.includes(`\`${name}\``), `README names ${name}`);
+  }
+});
