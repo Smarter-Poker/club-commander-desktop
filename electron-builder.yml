@@ -87,8 +87,9 @@ dmg:
 win:
   icon: assets/icon.ico
   target:
+    # Electron 45+ dropped 32-bit Windows (ia32) binaries; build x64 only.
     - target: nsis
-      arch: [x64, ia32]
+      arch: [x64]
     - target: portable
       arch: [x64]
   legalTrademarks: Club Commander is a trademark of Smarter.Poker

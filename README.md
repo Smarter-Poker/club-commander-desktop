@@ -42,8 +42,8 @@ into Electron by `main.js`.
 1. Bump `version` in `package.json` (and the lockfile: `npm install --package-lock-only`).
 2. Merge to `main`, then push the tag `v<version>`.
 3. `.github/workflows/build-release.yml` refuses a tag that does not match
-   `package.json`, runs the tests, builds macOS (x64 + arm64), Windows (x64 +
-   ia32 installer, portable) and Linux (AppImage, deb), and publishes ONE
+   `package.json`, runs the tests, builds macOS (x64 + arm64), Windows (x64
+   installer, portable) and Linux (AppImage, deb), and publishes ONE
    release with every installer plus the `latest*.yml` and `.blockmap` files
    the auto-updater reads.
 
