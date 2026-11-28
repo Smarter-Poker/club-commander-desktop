@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-24.04
+    env:
+      # The tests are pure Node and static checks; no Electron binary needed.
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Syntax check
+        run: node --check main.js && node --check preload.js && node --check src/policy.js
+      - name: Run tests
+        run: npm test
+
+  smoke:
+    name: Electron Smoke
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install dependencies (with the Electron binary)
+        run: npm ci
+      # Ubuntu 24.04 restricts unprivileged user namespaces, so Chromium's own
+      # sandbox cannot start on the runner; the renderer sandbox
+      # (webPreferences.sandbox) is what this run checks.
+      - name: "Live Site: The Window Stays On Commander Hosts And The Guards Hold"
+        run: SMOKE_EXPECT_APP=1 xvfb-run -a npx electron --no-sandbox tests/smoke/run-app.js
+      - name: "No Network: The Offline Page With Retry Is Shown"
+        run: SMOKE_EXPECT_OFFLINE=1 xvfb-run -a npx electron --no-sandbox --proxy-server=127.0.0.1:9 tests/smoke/run-app.js

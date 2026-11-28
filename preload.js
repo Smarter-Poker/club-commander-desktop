@@ -1,36 +1,37 @@
-const { contextBridge, ipcRenderer } = require('electron');
+'use strict';
 
-// Expose protected methods for the renderer process
-contextBridge.exposeInMainWorld('electronAPI', {
-  // App info
-  getVersion: () => process.versions.electron,
-  getPlatform: () => process.platform,
-  
-  // Window controls
-  minimize: () => ipcRenderer.send('minimize-window'),
-  maximize: () => ipcRenderer.send('maximize-window'),
-  close: () => ipcRenderer.send('close-window'),
-  
-  // Updates
-  checkForUpdates: () => ipcRenderer.send('check-for-updates'),
-  
-  // Notifications
-  showNotification: (title, body) => {
-    new Notification(title, { body });
-  },
-  
-  // Printing
-  print: () => ipcRenderer.send('print'),
-  
-  // Check if running in Electron
-  isElectron: true
+// Sandboxed preload. It exposes three read-only facts and nothing that can
+// reach the operating system: no IPC channel, no Node API, no shell.
+// The earlier preload sent five IPC messages (minimize, maximize, close,
+// check-for-updates, print) that main.js never handled, and labelled the
+// Electron runtime version as the app version.
+const { contextBridge } = require('electron');
+
+const VERSION_FLAG = '--club-commander-version=';
+
+function appVersion() {
+  const argv = Array.isArray(process.argv) ? process.argv : [];
+  const arg = argv.find((value) => typeof value === 'string' && value.startsWith(VERSION_FLAG));
+  const version = arg ? arg.slice(VERSION_FLAG.length) : '';
+  return /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version) ? version : '';
+}
+
+const desktop = Object.freeze({
+  isDesktopApp: true,
+  platform: String(process.platform),
+  appVersion: appVersion(),
 });
 
-// Inject a flag so the web app knows it's running in Electron
+contextBridge.exposeInMainWorld('clubCommanderDesktop', desktop);
+
+// Kept for pages written against the first wrapper: the same facts under the
+// old name, without the dead methods.
+contextBridge.exposeInMainWorld('electronAPI', Object.freeze({
+  isElectron: true,
+  getPlatform: () => desktop.platform,
+  getVersion: () => desktop.appVersion,
+}));
+
 window.addEventListener('DOMContentLoaded', () => {
-  // Add class to body for Electron-specific styling
-  document.body.classList.add('electron-app');
-  
-  // Log startup
-  console.log('Club Commander Desktop v' + process.versions.electron);
+  if (document.body) document.body.classList.add('electron-app');
 });

@@ -1,0 +1,222 @@
+'use strict';
+
+// Static checks of the files Electron and electron-builder read. They need no
+// display and no Electron binary.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const root = path.resolve(__dirname, '..');
+const read = (file) => fs.readFileSync(path.join(root, file), 'utf8');
+const mainJs = read('main.js');
+const preloadJs = read('preload.js');
+const rendererHtml = read('renderer/index.html');
+const builderYml = read('electron-builder.yml');
+const pkg = JSON.parse(read('package.json'));
+const lock = JSON.parse(read('package-lock.json'));
+
+function securePreferencesBody() {
+  const start = mainJs.indexOf('function securePreferences(');
+  assert.notEqual(start, -1, 'main.js defines securePreferences()');
+  const end = mainJs.indexOf('\n}\n', start);
+  return mainJs.slice(start, end);
+}
+
+test('Every window uses the locked-down webPreferences', () => {
+  const body = securePreferencesBody();
+  for (const [key, value] of [
+    ['nodeIntegration', 'false'],
+    ['nodeIntegrationInWorker', 'false'],
+    ['nodeIntegrationInSubFrames', 'false'],
+    ['contextIsolation', 'true'],
+    ['sandbox', 'true'],
+    ['webSecurity', 'true'],
+    ['allowRunningInsecureContent', 'false'],
+    ['experimentalFeatures', 'false'],
+    ['webviewTag', 'false'],
+  ]) {
+    assert.match(body, new RegExp(`\\b${key}: ${value},`), `${key} must be ${value}`);
+  }
+  // Both the main window and every popup are built from it.
+  assert.match(mainJs, /new BrowserWindow\(\{[\s\S]*?webPreferences: securePreferences\(/);
+  assert.match(mainJs, /overrideBrowserWindowOptions: \{[\s\S]*?webPreferences: securePreferences\(\)/);
+  // No other webPreferences object anywhere.
+  assert.equal((mainJs.match(/webPreferences:/g) || []).length, 2);
+  assert.doesNotMatch(mainJs, /enableBlinkFeatures|enableRemoteModule|@electron\/remote|allowRunningInsecureContent: true/);
+});
+
+test('Navigation, popups, redirects and webviews are guarded for every webContents', () => {
+  assert.match(mainJs, /app\.on\('web-contents-created'/);
+  assert.match(mainJs, /contents\.on\('will-navigate', guard\)/);
+  assert.match(mainJs, /contents\.on\('will-redirect'/);
+  assert.match(mainJs, /contents\.setWindowOpenHandler\(/);
+  assert.match(mainJs, /contents\.on\('will-attach-webview', \(event\) => event\.preventDefault\(\)\)/);
+  // The spoofable substring checks are gone for good.
+  assert.doesNotMatch(mainJs, /\.includes\('smarter\.poker'\)|\.includes\('vercel\.app'\)|\.includes\('supabase\.co'\)/);
+  assert.doesNotMatch(mainJs, /vercel\.app/);
+  // shell.openExternal only behind the policy.
+  const calls = mainJs.match(/shell\.openExternal\(/g) || [];
+  assert.equal(calls.length, 1, 'one guarded openExternal call site');
+  assert.match(mainJs, /if \(policy\.classifyUrl\(url\) === 'external'\) shell\.openExternal\(url\)/);
+});
+
+test('Permissions are decided by the tested policy, deny by default', () => {
+  assert.match(mainJs, /setPermissionRequestHandler\([\s\S]*?policy\.decidePermissionRequest\(/);
+  assert.match(mainJs, /setPermissionCheckHandler\([\s\S]*?policy\.decidePermissionCheck\(/);
+  assert.match(mainJs, /setDevicePermissionHandler\(\(\) => false\)/);
+});
+
+test('The sign-in survives restarts: default persistent session, no in-memory partition', () => {
+  assert.doesNotMatch(mainJs, /partition:/);
+  assert.doesNotMatch(mainJs, /fromPartition\(/);
+  assert.doesNotMatch(mainJs, /clearStorageData|clearCache\(/);
+  assert.match(mainJs, /cookies\.flushStore\(\)/);
+  assert.match(mainJs, /requestSingleInstanceLock\(\)/);
+});
+
+test('Quitting from the tray or an update install is not swallowed by hide-to-tray', () => {
+  assert.match(mainJs, /tray && !isQuitting/);
+  assert.match(mainJs, /app\.on\('before-quit', \(\) => \{\s*isQuitting = true;/);
+  assert.match(mainJs, /isQuitting = true;\s*autoUpdater\.quitAndInstall\(\)/);
+});
+
+test('The site failing to load shows the offline page with Retry', () => {
+  assert.match(mainJs, /'did-fail-load'/);
+  assert.match(mainJs, /showLocalPage\(contents, 'offline'/);
+  assert.match(mainJs, /'render-process-gone'/);
+  assert.match(rendererHtml, /<button type="button" id="retry">Retry<\/button>/);
+  assert.match(rendererHtml, /addEventListener\('online', go\)/);
+});
+
+test('The preload exposes facts only: no IPC, no Node, no shell', () => {
+  const code = preloadJs.replace(/^\s*\/\/.*$/gm, '');
+  assert.doesNotMatch(code, /ipcRenderer|require\('(?:fs|child_process|path|os)'\)|shell|new Notification/);
+  assert.deepEqual([...code.matchAll(/require\('([^']+)'\)/g)].map((m) => m[1]), ['electron']);
+  assert.match(preloadJs, /contextBridge\.exposeInMainWorld\('clubCommanderDesktop', desktop\)/);
+  assert.match(preloadJs, /Object\.freeze\(/);
+  assert.doesNotMatch(preloadJs, /process\.versions\.electron/);
+});
+
+test('The local page has a strict CSP whose script hash matches its one script', () => {
+  const scripts = [...rendererHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+  assert.equal(scripts.length, 1);
+  assert.doesNotMatch(rendererHtml, /<script[^>]+src=/);
+  const hash = crypto.createHash('sha256').update(scripts[0][1]).digest('base64');
+  const csp = rendererHtml.match(/http-equiv="Content-Security-Policy" content="([^"]+)"/);
+  assert.ok(csp, 'CSP meta present');
+  assert.match(csp[1], /default-src 'none'/);
+  assert.ok(csp[1].includes(`script-src 'sha256-${hash}'`), `CSP must carry sha256-${hash}`);
+  assert.doesNotMatch(csp[1], /unsafe-eval|script-src[^;]*unsafe-inline/);
+});
+
+const BANNED = /(yellow|gold|amber|purple|violet|lavender|pink|magenta|fuchsia)/i;
+
+function hueOf(hex) {
+  const n = hex.length === 4 ? hex.slice(1).split('').map((c) => c + c).join('') : hex.slice(1, 7);
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(n.slice(i, i + 2), 16) / 255);
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const d = max - min;
+  const l = (max + min) / 2;
+  const s = d === 0 ? 0 : d / (1 - Math.abs(2 * l - 1));
+  let h = 0;
+  if (d !== 0) {
+    if (max === r) h = 60 * (((g - b) / d) % 6);
+    else if (max === g) h = 60 * ((b - r) / d + 2);
+    else h = 60 * ((r - g) / d + 4);
+  }
+  return { h: (h + 360) % 360, s };
+}
+
+test('#SmarterDesign: the local page uses the palette and no banned hue', () => {
+  for (const colour of ['#040D18', '#0A1829', '#F2F7FF', '#BDD0E2', '#86DAFF', '#0C55C0']) {
+    assert.ok(rendererHtml.includes(colour), colour);
+  }
+  assert.doesNotMatch(rendererHtml, BANNED);
+  for (const [hex] of rendererHtml.matchAll(/#[0-9a-fA-F]{6}\b|#[0-9a-fA-F]{3}\b/g)) {
+    const { h, s } = hueOf(hex);
+    if (s < 0.2) continue;
+    assert.ok(!(h >= 30 && h <= 70), `${hex} is in the yellow/amber/gold band`);
+    assert.ok(!(h >= 260 && h <= 345), `${hex} is in the purple/violet/pink/magenta band`);
+  }
+  assert.match(mainJs, /const INK = '#040D18'/);
+});
+
+function titleCase(label) {
+  return label.split(/\s+/).every((word) => /^[A-Z0-9]/.test(word));
+}
+
+test('Every visible label is Title Case', () => {
+  const labels = [...mainJs.matchAll(/label: '([^']+)'/g)].map((m) => m[1]);
+  assert.ok(labels.length > 20);
+  for (const label of labels) assert.ok(titleCase(label), `menu label "${label}"`);
+  for (const m of mainJs.matchAll(/(?:title|message|detail): [`']([^`'$]+)[`']/g)) {
+    assert.ok(titleCase(m[1].replace(/\\n/g, ' ')), `dialog text "${m[1]}"`);
+  }
+  const visibleText = rendererHtml
+    .replace(/<style>[\s\S]*?<\/style>/, '')
+    .replace(/<script>[\s\S]*?<\/script>/, '')
+    .match(/>([^<>]*[A-Za-z][^<>]*)</g) || [];
+  for (const chunk of visibleText) {
+    const text = chunk.slice(1, -1).trim();
+    if (text) assert.ok(titleCase(text), `page text "${text}"`);
+  }
+  for (const m of rendererHtml.matchAll(/textContent = '([^']+)'/g)) assert.ok(titleCase(m[1]), m[1]);
+});
+
+test('No emoji in source', () => {
+  const emoji = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{1F000}-\u{1F2FF}]/u;
+  for (const file of ['main.js', 'preload.js', 'src/policy.js', 'renderer/index.html', 'electron-builder.yml']) {
+    assert.doesNotMatch(read(file), emoji, file);
+  }
+});
+
+test('Dead help hosts are gone from the app', () => {
+  for (const file of ['main.js', 'src/policy.js']) {
+    assert.doesNotMatch(read(file), /docs\.smarter\.poker|support\.smarter\.poker/, file);
+  }
+});
+
+test('One electron-builder configuration, and every file it names exists', () => {
+  assert.equal(pkg.build, undefined, 'package.json "build" would silently override electron-builder.yml');
+  for (const file of ['assets/icon.icns', 'assets/icon.ico', 'assets/icon.png', 'build/entitlements.mac.plist']) {
+    assert.ok(builderYml.includes(file), `${file} referenced`);
+    assert.ok(fs.existsSync(path.join(root, file)), `${file} exists`);
+  }
+  for (const [, file] of builderYml.matchAll(/^\s*(?:license|background):\s*(\S+)/gm)) {
+    assert.ok(fs.existsSync(path.join(root, file)), `${file} exists`);
+  }
+  for (const entry of ['main.js', 'preload.js', 'src/**/*', 'renderer/**/*', 'assets/**/*']) {
+    assert.ok(builderYml.includes(`  - ${entry}`), `${entry} packaged`);
+  }
+  assert.match(builderYml, /artifactName: Club-Commander-\$\{version\}-\$\{arch\}\.\$\{ext\}/);
+  assert.doesNotMatch(builderYml, /^[^#]*\$\{productName\}/m, 'no spaces in artifact names');
+  assert.match(builderYml, /runAsNode: false/);
+  assert.match(builderYml, /NSCameraUsageDescription/);
+  const plist = read('build/entitlements.mac.plist');
+  assert.match(plist, /com\.apple\.security\.device\.camera/);
+  assert.doesNotMatch(plist, /network\.server|device\.audio-input/);
+});
+
+test('Electron is a supported major and the lockfile agrees with package.json', () => {
+  const installed = lock.packages['node_modules/electron'].version;
+  const major = Number(installed.split('.')[0]);
+  assert.ok(major >= 43, `Electron ${installed} is past end of support`);
+  assert.equal(lock.version, pkg.version);
+  assert.equal(lock.packages[''].version, pkg.version);
+});
+
+test('Release workflow ships what the auto-updater reads', () => {
+  const wf = read('.github/workflows/build-release.yml');
+  assert.match(wf, /npm ci/);
+  assert.match(wf, /npm test/);
+  assert.match(wf, /dist\/latest\*\.yml/);
+  assert.match(wf, /dist\/\*\.blockmap/);
+  assert.match(wf, /package\.json version/i);
+  const ci = read('.github/workflows/ci.yml');
+  assert.match(ci, /pull_request/);
+  assert.match(ci, /npm test/);
+});

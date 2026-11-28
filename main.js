@@ -1,62 +1,114 @@
-const { app, BrowserWindow, Menu, Tray, shell, dialog } = require('electron');
+'use strict';
+
+const { app, BrowserWindow, Menu, Tray, shell, dialog, session } = require('electron');
 const { autoUpdater } = require('electron-updater');
 const path = require('path');
+const policy = require('./src/policy');
 
-// Keep a global reference to prevent garbage collection
-let mainWindow;
-let tray;
+// One running copy. Two instances would fight over the same profile directory
+// (and its stored sign-in); a second launch focuses the first instead.
+if (!app.requestSingleInstanceLock()) {
+  app.exit(0);
+}
 
-// Production URL
-const COMMANDER_URL = 'https://smarter.poker/commander/login';
+let mainWindow = null;
+let tray = null;
+let isQuitting = false;
+let manualUpdateCheck = false;
+// Set while a local page (splash, offline, crashed) is showing, so the next
+// Commander page can drop it from history: Back must never land on it.
+let dropLocalPageFromHistory = false;
 
-// Auto-updater configuration
-autoUpdater.autoDownload = true;
-autoUpdater.autoInstallOnAppQuit = true;
+const RENDERER_PAGE = path.join(__dirname, 'renderer', 'index.html');
+const ICON_PATH = path.join(__dirname, 'assets', process.platform === 'win32' ? 'icon.ico' : 'icon.png');
+
+// #SmarterDesign ink: the colour behind the window before the first paint.
+const INK = '#040D18';
+
+// Every window this app opens uses these preferences. Popups (receipt
+// printing, TV displays) get the same locks and no preload.
+function securePreferences(extra) {
+  return Object.assign(
+    {
+      nodeIntegration: false,
+      nodeIntegrationInWorker: false,
+      nodeIntegrationInSubFrames: false,
+      contextIsolation: true,
+      sandbox: true,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      experimentalFeatures: false,
+      webviewTag: false,
+      navigateOnDragDrop: false,
+      spellcheck: true,
+      devTools: !app.isPackaged,
+    },
+    extra || {}
+  );
+}
+
+function showLocalPage(contents, mode, details) {
+  dropLocalPageFromHistory = true;
+  const query = { mode };
+  if (details && details.retry) query.retry = policy.retryTarget(details.retry);
+  if (details && details.reason) query.reason = String(details.reason).slice(0, 120);
+  contents.loadFile(RENDERER_PAGE, { query }).catch(() => {});
+}
 
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1400,
     height: 900,
     minWidth: 1024,
-    minHeight: 768,
+    minHeight: 700,
     title: 'Club Commander',
-    icon: path.join(__dirname, 'assets', process.platform === 'win32' ? 'icon.ico' : 'icon.png'),
-    webPreferences: {
+    icon: ICON_PATH,
+    show: false,
+    backgroundColor: INK,
+    webPreferences: securePreferences({
       preload: path.join(__dirname, 'preload.js'),
-      nodeIntegration: false,
-      contextIsolation: true,
-      webSecurity: true
-    },
-    show: false, // Don't show until ready
-    backgroundColor: '#1a1a2e' // Dark theme background
+      additionalArguments: [`--club-commander-version=${app.getVersion()}`],
+    }),
   });
 
-  // Load the Commander web app
-  mainWindow.loadURL(COMMANDER_URL);
+  const contents = mainWindow.webContents;
 
-  // Show window when ready
+  // Splash first (renderer/index.html), then Commander. The splash stays on
+  // screen until the first Commander page commits, so a slow network shows
+  // "Connecting" instead of an empty window.
   mainWindow.once('ready-to-show', () => {
     mainWindow.show();
-    
-    // Check for updates after window shows
+    contents.loadURL(policy.COMMANDER_START_URL).catch(() => {});
     if (app.isPackaged) {
-      autoUpdater.checkForUpdatesAndNotify();
+      autoUpdater.checkForUpdates().catch((err) => console.error('Update check failed:', err && err.message));
     }
   });
+  showLocalPage(contents, 'splash');
 
-  // Handle external links
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    // Open external links in default browser
-    if (url.startsWith('http') && !url.includes('smarter.poker') && !url.includes('vercel.app')) {
-      shell.openExternal(url);
-      return { action: 'deny' };
-    }
-    return { action: 'allow' };
+  // Back must never land on the local splash or offline page.
+  contents.on('did-navigate', (_event, url) => {
+    if (!dropLocalPageFromHistory || policy.classifyUrl(url) === 'block') return;
+    dropLocalPageFromHistory = false;
+    contents.navigationHistory.clear();
   });
 
-  // Handle window close - minimize to tray on Windows/Linux
+  // The site could not load: show the offline page with a Retry button
+  // instead of a blank window.
+  contents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3 /* ERR_ABORTED: a redirect or a new navigation */) return;
+    if (typeof validatedURL === 'string' && validatedURL.startsWith('file:')) return;
+    showLocalPage(contents, 'offline', { retry: validatedURL, reason: errorDescription });
+  });
+
+  contents.on('render-process-gone', (_event, details) => {
+    if (details && details.reason === 'clean-exit') return;
+    showLocalPage(contents, 'crashed', { retry: contents.getURL(), reason: details && details.reason });
+  });
+
+  // Windows and Linux keep running in the tray when the window is closed;
+  // a real quit (menu, tray, update install) sets isQuitting first.
   mainWindow.on('close', (event) => {
-    if (process.platform !== 'darwin' && tray) {
+    if (process.platform !== 'darwin' && tray && !isQuitting) {
       event.preventDefault();
       mainWindow.hide();
     }
@@ -65,212 +117,294 @@ function createWindow() {
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
+}
 
-  // Create application menu
-  createMenu();
+function focusedContents() {
+  const win = BrowserWindow.getFocusedWindow() || mainWindow;
+  return win ? win.webContents : null;
+}
+
+function openInApp(url) {
+  if (!mainWindow) createWindow();
+  mainWindow.show();
+  mainWindow.webContents.loadURL(url).catch(() => {});
+}
+
+function openExternal(url) {
+  if (policy.classifyUrl(url) === 'external') shell.openExternal(url).catch(() => {});
+}
+
+function checkForUpdatesManually() {
+  if (!app.isPackaged) {
+    dialog.showMessageBox(mainWindow, {
+      type: 'info',
+      title: 'Check For Updates',
+      message: 'Updates Are Checked In Installed Builds Only',
+    });
+    return;
+  }
+  manualUpdateCheck = true;
+  autoUpdater.checkForUpdates().catch((err) => {
+    manualUpdateCheck = false;
+    dialog.showMessageBox(mainWindow, {
+      type: 'warning',
+      title: 'Check For Updates',
+      message: 'The Update Check Could Not Be Completed',
+      detail: String((err && err.message) || err),
+    });
+  });
 }
 
 function createMenu() {
-  const template = [
+  const isMac = process.platform === 'darwin';
+  const template = [];
+
+  if (isMac) {
+    template.push({
+      label: app.name,
+      submenu: [
+        { role: 'about', label: 'About Club Commander' },
+        { label: 'Check For Updates', click: checkForUpdatesManually },
+        { type: 'separator' },
+        { role: 'services', label: 'Services' },
+        { type: 'separator' },
+        { role: 'hide', label: 'Hide Club Commander' },
+        { role: 'hideOthers', label: 'Hide Others' },
+        { role: 'unhide', label: 'Show All' },
+        { type: 'separator' },
+        { role: 'quit', label: 'Quit Club Commander' },
+      ],
+    });
+  }
+
+  template.push(
     {
       label: 'File',
       submenu: [
-        {
-          label: 'Refresh',
-          accelerator: 'CmdOrCtrl+R',
-          click: () => mainWindow.reload()
-        },
+        { label: 'Reload', accelerator: 'CmdOrCtrl+R', click: () => { const c = focusedContents(); if (c) c.reload(); } },
+        { label: 'Force Reload', accelerator: 'CmdOrCtrl+Shift+R', click: () => { const c = focusedContents(); if (c) c.reloadIgnoringCache(); } },
         { type: 'separator' },
-        {
-          label: 'Print',
-          accelerator: 'CmdOrCtrl+P',
-          click: () => mainWindow.webContents.print()
-        },
-        { type: 'separator' },
-        { role: 'quit' }
-      ]
+        { label: 'Print', accelerator: 'CmdOrCtrl+P', click: () => { const c = focusedContents(); if (c) c.print(); } },
+        ...(isMac ? [{ type: 'separator' }, { role: 'close', label: 'Close Window' }] : [{ type: 'separator' }, { label: 'Quit', accelerator: 'Ctrl+Q', click: () => app.quit() }]),
+      ],
     },
     {
       label: 'Edit',
       submenu: [
-        { role: 'undo' },
-        { role: 'redo' },
+        { role: 'undo', label: 'Undo' },
+        { role: 'redo', label: 'Redo' },
         { type: 'separator' },
-        { role: 'cut' },
-        { role: 'copy' },
-        { role: 'paste' },
-        { role: 'selectAll' }
-      ]
+        { role: 'cut', label: 'Cut' },
+        { role: 'copy', label: 'Copy' },
+        { role: 'paste', label: 'Paste' },
+        { role: 'selectAll', label: 'Select All' },
+      ],
     },
     {
       label: 'View',
       submenu: [
-        { role: 'resetZoom' },
-        { role: 'zoomIn' },
-        { role: 'zoomOut' },
+        { label: 'Back', accelerator: isMac ? 'Cmd+[' : 'Alt+Left', click: () => { const c = focusedContents(); if (c && c.navigationHistory.canGoBack()) c.navigationHistory.goBack(); } },
+        { label: 'Forward', accelerator: isMac ? 'Cmd+]' : 'Alt+Right', click: () => { const c = focusedContents(); if (c && c.navigationHistory.canGoForward()) c.navigationHistory.goForward(); } },
+        { label: 'Go To Commander Home', click: () => openInApp(policy.COMMANDER_START_URL) },
         { type: 'separator' },
-        { role: 'togglefullscreen' }
-      ]
-    },
-    {
-      label: 'Help',
-      submenu: [
-        {
-          label: 'Documentation',
-          click: () => shell.openExternal('https://docs.smarter.poker/commander')
-        },
-        {
-          label: 'Support',
-          click: () => shell.openExternal('https://support.smarter.poker')
-        },
+        { role: 'resetZoom', label: 'Actual Size' },
+        { role: 'zoomIn', label: 'Zoom In' },
+        { role: 'zoomOut', label: 'Zoom Out' },
         { type: 'separator' },
-        {
-          label: 'Check for Updates',
-          click: () => {
-            autoUpdater.checkForUpdatesAndNotify();
-          }
-        },
-        { type: 'separator' },
-        {
-          label: 'About Club Commander',
-          click: () => {
-            dialog.showMessageBox(mainWindow, {
-              type: 'info',
-              title: 'About Club Commander',
-              message: 'Club Commander',
-              detail: `Version: ${app.getVersion()}\n\nPoker Room Management Software\n\n© 2026 Smarter.Poker`
-            });
-          }
-        }
-      ]
+        { role: 'togglefullscreen', label: 'Toggle Full Screen' },
+        ...(app.isPackaged ? [] : [{ type: 'separator' }, { role: 'toggleDevTools', label: 'Toggle Developer Tools' }]),
+      ],
     }
-  ];
+  );
 
-  // macOS specific menu
-  if (process.platform === 'darwin') {
-    template.unshift({
-      label: app.getName(),
-      submenu: [
-        { role: 'about' },
-        { type: 'separator' },
-        { role: 'services' },
-        { type: 'separator' },
-        { role: 'hide' },
-        { role: 'hideOthers' },
-        { role: 'unhide' },
-        { type: 'separator' },
-        { role: 'quit' }
-      ]
-    });
+  if (isMac) {
+    template.push({ role: 'windowMenu', label: 'Window' });
   }
 
-  const menu = Menu.buildFromTemplate(template);
-  Menu.setApplicationMenu(menu);
+  template.push({
+    label: 'Help',
+    submenu: [
+      { label: 'Commander Documentation', click: () => openInApp(policy.COMMANDER_DOCS_URL) },
+      { label: 'Smarter.Poker Help Center', click: () => openExternal(policy.HELP_CENTER_URL) },
+      { label: 'Email Support', click: () => openExternal(policy.SUPPORT_EMAIL_URL) },
+      ...(isMac
+        ? []
+        : [
+            { type: 'separator' },
+            { label: 'Check For Updates', click: checkForUpdatesManually },
+            { type: 'separator' },
+            {
+              label: 'About Club Commander',
+              click: () => {
+                dialog.showMessageBox(mainWindow, {
+                  type: 'info',
+                  title: 'About Club Commander',
+                  message: 'Club Commander',
+                  detail: `Version ${app.getVersion()}\n\nPoker Room Management Software\n\nCopyright 2026 Smarter.Poker`,
+                });
+              },
+            },
+          ]),
+    ],
+  });
+
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
 function createTray() {
-  const iconPath = path.join(__dirname, 'assets', process.platform === 'win32' ? 'icon.ico' : 'icon.png');
-  tray = new Tray(iconPath);
-  
-  const contextMenu = Menu.buildFromTemplate([
-    {
-      label: 'Open Club Commander',
-      click: () => {
-        if (mainWindow) {
-          mainWindow.show();
-        }
-      }
-    },
-    { type: 'separator' },
-    {
-      label: 'Quit',
-      click: () => {
-        app.quit();
-      }
-    }
-  ]);
-
+  tray = new Tray(ICON_PATH);
   tray.setToolTip('Club Commander');
-  tray.setContextMenu(contextMenu);
-
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      { label: 'Open Club Commander', click: () => { if (mainWindow) mainWindow.show(); else createWindow(); } },
+      { type: 'separator' },
+      { label: 'Quit Club Commander', click: () => app.quit() },
+    ])
+  );
   tray.on('click', () => {
-    if (mainWindow) {
-      mainWindow.isVisible() ? mainWindow.hide() : mainWindow.show();
-    }
+    if (!mainWindow) return createWindow();
+    if (mainWindow.isVisible()) mainWindow.hide();
+    else mainWindow.show();
   });
 }
 
-// Auto-updater events
-autoUpdater.on('checking-for-update', () => {
-  console.log('Checking for updates...');
+// --- Security: every webContents this app ever creates --------------------
+
+app.on('web-contents-created', (_event, contents) => {
+  // Top-level navigation: Commander, the hub and sign-in hops stay in the
+  // window; any other web link opens in the default browser; anything else
+  // (file:, javascript:, custom schemes) is refused.
+  // Electron passes the URL on the event object (the positional argument is
+  // the deprecated form); read both so a future removal cannot open the gate.
+  const guard = (event, url) => {
+    const target = typeof event.url === 'string' ? event.url : url;
+    const decision = policy.decideNavigation(target);
+    if (decision.allow) return;
+    event.preventDefault();
+    if (decision.openExternally) openExternal(target);
+  };
+  contents.on('will-navigate', guard);
+  contents.on('will-redirect', (event, url, _isInPlace, isMainFrame) => {
+    const mainFrame = typeof event.isMainFrame === 'boolean' ? event.isMainFrame : isMainFrame;
+    if (mainFrame) guard(event, url);
+  });
+
+  // New windows: receipt printing (about:blank) and Commander displays open
+  // in-app with the same locked preferences; everything else is external or
+  // refused.
+  contents.setWindowOpenHandler(({ url }) => {
+    const decision = policy.decideWindowOpen(url);
+    if (decision.openExternally) openExternal(url);
+    if (decision.action !== 'allow') return { action: 'deny' };
+    return {
+      action: 'allow',
+      overrideBrowserWindowOptions: {
+        backgroundColor: INK,
+        autoHideMenuBar: true,
+        icon: ICON_PATH,
+        webPreferences: securePreferences(),
+      },
+    };
+  });
+
+  // Commander never embeds a <webview>.
+  contents.on('will-attach-webview', (event) => event.preventDefault());
+});
+
+function installSessionPolicy() {
+  const ses = session.defaultSession;
+  ses.setPermissionRequestHandler((_contents, permission, callback, details) => {
+    callback(policy.decidePermissionRequest(permission, details));
+  });
+  ses.setPermissionCheckHandler((_contents, permission, requestingOrigin, details) =>
+    policy.decidePermissionCheck(permission, requestingOrigin, details)
+  );
+  // No USB, HID, serial or Bluetooth devices.
+  ses.setDevicePermissionHandler(() => false);
+}
+
+// --- Auto-update ----------------------------------------------------------
+
+autoUpdater.autoDownload = true;
+autoUpdater.autoInstallOnAppQuit = true;
+
+autoUpdater.on('update-not-available', () => {
+  if (!manualUpdateCheck) return;
+  manualUpdateCheck = false;
+  dialog.showMessageBox(mainWindow, {
+    type: 'info',
+    title: 'Check For Updates',
+    message: 'Club Commander Is Up To Date',
+    detail: `Version ${app.getVersion()}`,
+  });
 });
 
 autoUpdater.on('update-available', (info) => {
-  console.log('Update available:', info.version);
+  if (!manualUpdateCheck) return;
+  manualUpdateCheck = false;
   dialog.showMessageBox(mainWindow, {
     type: 'info',
     title: 'Update Available',
-    message: `A new version (${info.version}) is available and will be downloaded automatically.`
+    message: `Version ${info.version} Is Downloading`,
+    detail: 'You Will Be Asked To Restart When It Is Ready.',
   });
-});
-
-autoUpdater.on('update-not-available', () => {
-  console.log('No updates available');
 });
 
 autoUpdater.on('error', (err) => {
-  console.error('Auto-updater error:', err);
-});
-
-autoUpdater.on('download-progress', (progressObj) => {
-  console.log(`Download progress: ${progressObj.percent.toFixed(1)}%`);
+  console.error('Auto-update error:', err && err.message);
 });
 
 autoUpdater.on('update-downloaded', (info) => {
-  dialog.showMessageBox(mainWindow, {
-    type: 'info',
-    title: 'Update Ready',
-    message: `Version ${info.version} has been downloaded. Restart to apply the update?`,
-    buttons: ['Restart Now', 'Later']
-  }).then((result) => {
-    if (result.response === 0) {
-      autoUpdater.quitAndInstall();
-    }
-  });
+  dialog
+    .showMessageBox(mainWindow, {
+      type: 'info',
+      title: 'Update Ready',
+      message: `Version ${info.version} Is Ready`,
+      detail: 'Restart Club Commander To Finish Updating.',
+      buttons: ['Restart Now', 'Later'],
+      defaultId: 0,
+      cancelId: 1,
+    })
+    .then((result) => {
+      if (result.response === 0) {
+        isQuitting = true;
+        autoUpdater.quitAndInstall();
+      }
+    });
 });
 
-// App events
+// --- App lifecycle --------------------------------------------------------
+
+app.on('second-instance', () => {
+  if (!mainWindow) return createWindow();
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+});
+
 app.whenReady().then(() => {
+  app.userAgentFallback = policy.sanitizeUserAgent(app.userAgentFallback);
+  installSessionPolicy();
+  createMenu();
   createWindow();
-  
-  // Create tray on Windows/Linux
+
   if (process.platform !== 'darwin') {
     createTray();
   }
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
-    }
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    else if (mainWindow) mainWindow.show();
   });
+});
+
+app.on('before-quit', () => {
+  isQuitting = true;
+  // The sign-in lives in the default (persistent) session; make sure its
+  // cookies reach disk before the process exits.
+  session.defaultSession.cookies.flushStore().catch(() => {});
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit();
-  }
-});
-
-// Security: Prevent new window creation
-app.on('web-contents-created', (event, contents) => {
-  contents.on('will-navigate', (event, navigationUrl) => {
-    const parsedUrl = new URL(navigationUrl);
-    
-    // Allow navigation within our domains
-    if (!parsedUrl.hostname.includes('smarter.poker') && 
-        !parsedUrl.hostname.includes('vercel.app') &&
-        !parsedUrl.hostname.includes('supabase.co')) {
-      event.preventDefault();
-    }
-  });
+  if (process.platform !== 'darwin') app.quit();
 });

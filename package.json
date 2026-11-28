@@ -1,6 +1,6 @@
 {
   "name": "club-commander",
-  "version": "1.0.5",
+  "version": "1.1.0",
   "description": "Club Commander - Poker Room Management Software",
   "main": "main.js",
   "author": {
@@ -8,77 +8,28 @@
     "email": "admin@smarter.poker"
   },
   "license": "Proprietary",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "start": "electron .",
-    "build": "electron-builder",
-    "build:win": "electron-builder --win",
-    "build:mac": "electron-builder --mac",
-    "build:linux": "electron-builder --linux",
-    "build:all": "electron-builder -mwl",
-    "prebuild": "node scripts/verify-retired-telemetry.cjs",
-    "prebuild:win": "node scripts/verify-retired-telemetry.cjs",
-    "prebuild:mac": "node scripts/verify-retired-telemetry.cjs",
-    "prebuild:linux": "node scripts/verify-retired-telemetry.cjs",
-    "prebuild:all": "node scripts/verify-retired-telemetry.cjs"
-  },
-  "build": {
-    "appId": "poker.smarter.clubcommander",
-    "productName": "Club Commander",
-    "copyright": "Copyright \u00a9 2026 Smarter.Poker",
-    "directories": {
-      "output": "dist"
-    },
-    "files": [
-      "main.js",
-      "preload.js",
-      "renderer/**/*",
-      "assets/**/*"
-    ],
-    "mac": {
-      "category": "public.app-category.business",
-      "icon": "assets/icon.png",
-      "target": [
-        "dmg",
-        "zip"
-      ],
-      "hardenedRuntime": true,
-      "gatekeeperAssess": false
-    },
-    "win": {
-      "icon": "assets/icon.ico",
-      "target": [
-        "nsis",
-        "portable"
-      ],
-      "publisherName": "Smarter.Poker"
-    },
-    "nsis": {
-      "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true,
-      "createStartMenuShortcut": true,
-      "shortcutName": "Club Commander"
-    },
-    "linux": {
-      "icon": "assets/icon.png",
-      "target": [
-        "AppImage",
-        "deb"
-      ],
-      "category": "Office",
-      "maintainer": "admin@smarter.poker"
-    },
-    "publish": {
-      "provider": "github",
-      "owner": "Smarter-Poker",
-      "repo": "club-commander-desktop"
-    }
+    "test": "node --test \"tests/**/*.test.js\" && node scripts/verify-retired-telemetry.cjs",
+    "build": "electron-builder --publish never",
+    "build:win": "electron-builder --win --publish never",
+    "build:mac": "electron-builder --mac --publish never",
+    "build:linux": "electron-builder --linux --publish never",
+    "build:all": "electron-builder -mwl --publish never",
+    "prebuild": "npm test",
+    "prebuild:win": "npm test",
+    "prebuild:mac": "npm test",
+    "prebuild:linux": "npm test",
+    "prebuild:all": "npm test"
   },
   "dependencies": {
-    "electron-updater": "^6.1.7"
+    "electron-updater": "^6.8.11"
   },
   "devDependencies": {
-    "electron": "^28.1.0",
-    "electron-builder": "^25.1.8"
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0"
   }
 }

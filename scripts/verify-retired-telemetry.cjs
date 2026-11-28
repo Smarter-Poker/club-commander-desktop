@@ -13,7 +13,7 @@ function files(dir) {
     return entry.isDirectory() ? files(file) : /\.(?:[cm]?js|html|json|ya?ml)$/.test(file) ? [file] : [];
   });
 }
-for (const file of ['package.json','package-lock.json','main.js','preload.js',...files('renderer'),...files('.github/workflows')]) {
+for (const file of ['package.json','package-lock.json','main.js','preload.js',...files('src'),...files('tests'),...files('renderer'),...files('.github/workflows')]) {
   assert.doesNotMatch(fs.readFileSync(path.join(root,file),'utf8'), forbidden, file);
 }
 console.log('Retired telemetry guard passed: desktop source, dependency declarations, and workflows.');

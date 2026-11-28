@@ -1,6 +1,13 @@
+# The ONE electron-builder configuration for Club Commander Desktop.
+#
+# Until 1.1.0 there were two: this file and a "build" block in package.json.
+# electron-builder reads package.json's block first and ignores this file
+# whenever that block exists, so this file was dead (it named a LICENSE.txt
+# and a DMG background that do not exist, and the entitlements nobody used).
+# The package.json block is gone; tests/config.test.js keeps it gone.
 appId: poker.smarter.clubcommander
 productName: Club Commander
-copyright: Copyright © 2026 Smarter.Poker
+copyright: Copyright 2026 Smarter.Poker
 
 directories:
   output: dist
@@ -9,12 +16,31 @@ directories:
 files:
   - main.js
   - preload.js
+  - src/**/*
   - renderer/**/*
   - assets/**/*
   - "!**/*.map"
 
 asar: true
 compression: maximum
+
+# Electron fuses: the packaged app cannot be turned into a general Node
+# runtime (ELECTRON_RUN_AS_NODE), and NODE_OPTIONS / --inspect cannot inject
+# code into it.
+electronFuses:
+  runAsNode: false
+  enableNodeOptionsEnvironmentVariable: false
+  enableNodeCliInspectArguments: false
+  onlyLoadAppFromAsar: true
+  # Flipping a fuse edits the Electron binary; re-apply the ad-hoc signature
+  # so an unsigned Apple Silicon build still launches.
+  resetAdHocDarwinSignature: true
+
+# File names without spaces, so the GitHub release keeps exactly the names
+# that latest*.yml points the auto-updater at. (GitHub rewrites spaces to
+# dots; electron-builder's own upload rewrote them to dashes; the two never
+# matched, which is one reason no installed copy could find an update.)
+artifactName: Club-Commander-${version}-${arch}.${ext}
 
 mac:
   category: public.app-category.business
@@ -29,9 +55,10 @@ mac:
   entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.plist
   notarize: false
+  extendInfo:
+    NSCameraUsageDescription: Club Commander uses the camera to scan player IDs and membership barcodes.
 
 dmg:
-  background: build/dmg-background.png
   icon: assets/icon.icns
   iconSize: 100
   contents:
@@ -49,22 +76,24 @@ win:
       arch: [x64, ia32]
     - target: portable
       arch: [x64]
-  publisherName: Smarter.Poker
   legalTrademarks: Club Commander is a trademark of Smarter.Poker
 
+# Installer behaviour is unchanged from 1.0.x (assisted, per-user by
+# default), so existing installs update in place.
 nsis:
   oneClick: false
-  perMachine: true
   allowToChangeInstallationDirectory: true
-  allowElevation: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: Club Commander
   installerIcon: assets/icon.ico
   uninstallerIcon: assets/icon.ico
   installerHeaderIcon: assets/icon.ico
-  license: LICENSE.txt
   deleteAppDataOnUninstall: false
+  artifactName: Club-Commander-Setup-${version}.${ext}
+
+portable:
+  artifactName: Club-Commander-Portable-${version}.${ext}
 
 linux:
   icon: assets/icon.png
@@ -74,13 +103,17 @@ linux:
     - target: deb
       arch: [x64]
   category: Office
+  maintainer: admin@smarter.poker
   synopsis: Poker Room Management Software
   description: |
-    Club Commander is a comprehensive poker room management solution.
-    Features include table management, waitlist, tournaments, and analytics.
+    Club Commander is a poker room management application.
+    Table management, waitlist, tournaments and analytics.
   desktop:
-    StartupWMClass: club-commander
-    MimeType: x-scheme-handler/clubcommander
+    entry:
+      StartupWMClass: club-commander
+
+deb:
+  artifactName: club-commander_${version}_${arch}.${ext}
 
 publish:
   provider: github
