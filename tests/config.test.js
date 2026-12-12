@@ -91,13 +91,31 @@ test('The site failing to load shows the offline page with Retry', () => {
   assert.match(rendererHtml, /addEventListener\('online', go\)/);
 });
 
-test('The preload exposes facts only: no IPC, no Node, no shell', () => {
+test('The preload exposes facts and strictly allowlisted LAN printer IPC only: no Node, no shell, no arbitrary IPC', () => {
   const code = preloadJs.replace(/^\s*\/\/.*$/gm, '');
-  assert.doesNotMatch(code, /ipcRenderer|require\('(?:fs|child_process|path|os)'\)|shell|new Notification/);
+  assert.doesNotMatch(code, /require\('(?:fs|child_process|path|os|net|http)'\)|shell|new Notification|ipcRenderer\.(?:send|sendSync|on|once|postMessage)\b/);
   assert.deepEqual([...code.matchAll(/require\('([^']+)'\)/g)].map((m) => m[1]), ['electron']);
+  const invokedChannels = [...code.matchAll(/ipcRenderer\.invoke\(\s*'([^']+)'/g)].map((m) => m[1]);
+  assert.deepEqual(invokedChannels, [
+    'commander:lan-printer:discover',
+    'commander:lan-printer:probe',
+    'commander:lan-printer:print-raw',
+  ]);
+  // Every ipcRenderer.invoke call must use a static literal channel from the allowlist above.
+  assert.equal((code.match(/ipcRenderer\.invoke\(/g) || []).length, invokedChannels.length);
   assert.match(preloadJs, /contextBridge\.exposeInMainWorld\('clubCommanderDesktop', desktop\)/);
+  assert.match(preloadJs, /contextBridge\.exposeInMainWorld\('clubCommanderLanPrinter', lanPrinter\)/);
   assert.match(preloadJs, /Object\.freeze\(/);
   assert.doesNotMatch(preloadJs, /process\.versions\.electron/);
+
+  // Main process must register those exact three channels and gate every handler with policy.isAppUrl.
+  const handledChannels = [...mainJs.matchAll(/ipcMain\.handle\(\s*'([^']+)'/g)].map((m) => m[1]);
+  assert.deepEqual(handledChannels, invokedChannels);
+  assert.match(mainJs, /function assertTrustedIpcSender\(event\)[\s\S]*?policy\.isAppUrl\(senderUrl\)/);
+  const guardCalls = mainJs.match(/(?<!function\s)assertTrustedIpcSender\(event\);/g) || [];
+  assert.equal(guardCalls.length, handledChannels.length);
+  // Test-only loopback/port overrides must never be reachable from IPC handlers.
+  assert.doesNotMatch(mainJs, /_allowLoopbackForTest|_allowAnyPortForTest|_httpBannerPortForTest|_explicitHostsForTest/);
 });
 
 test('The local page has a strict CSP whose script hash matches its one script', () => {
@@ -169,7 +187,7 @@ test('Every visible label is Title Case', () => {
 
 test('No emoji in source', () => {
   const emoji = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{1F000}-\u{1F2FF}]/u;
-  for (const file of ['main.js', 'preload.js', 'src/policy.js', 'renderer/index.html', 'electron-builder.yml']) {
+  for (const file of ['main.js', 'preload.js', 'src/policy.js', 'src/lanPrinter.js', 'renderer/index.html', 'electron-builder.yml']) {
     assert.doesNotMatch(read(file), emoji, file);
   }
 });
@@ -197,6 +215,7 @@ test('One electron-builder configuration, and every file it names exists', () =>
   assert.match(builderYml, /runAsNode: false/);
   assert.doesNotMatch(builderYml, /arch:\s*\[[^\]]*\bia32\b/, 'Electron 45+ dropped win32 ia32 binaries');
   assert.match(builderYml, /NSCameraUsageDescription/);
+  assert.match(builderYml, /NSLocalNetworkUsageDescription/);
   const plist = read('build/entitlements.mac.plist');
   assert.match(plist, /com\.apple\.security\.device\.camera/);
   assert.doesNotMatch(plist, /network\.server|device\.audio-input/);

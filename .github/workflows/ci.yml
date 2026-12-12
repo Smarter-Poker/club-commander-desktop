@@ -28,7 +28,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
       - name: Syntax check
-        run: node --check main.js && node --check preload.js && node --check src/policy.js
+        run: node --check main.js && node --check preload.js && node --check src/policy.js && node --check src/lanPrinter.js
       - name: Run tests
         run: npm test
 

@@ -1,11 +1,10 @@
 'use strict';
 
-// Sandboxed preload. It exposes three read-only facts and nothing that can
-// reach the operating system: no IPC channel, no Node API, no shell.
-// The earlier preload sent five IPC messages (minimize, maximize, close,
-// check-for-updates, print) that main.js never handled, and labelled the
-// Electron runtime version as the app version.
-const { contextBridge } = require('electron');
+// Sandboxed preload. Exposes read-only desktop facts (plain structured-clone
+// safe values) plus the strictly allowlisted LAN/router thermal receipt printer
+// bridge (three fixed IPC invoke channels gated by policy.isAppUrl in main.js).
+// No Node APIs, no shell, no arbitrary IPC channels.
+const { contextBridge, ipcRenderer } = require('electron');
 
 const VERSION_FLAG = '--club-commander-version=';
 
@@ -20,9 +19,17 @@ const desktop = Object.freeze({
   isDesktopApp: true,
   platform: String(process.platform),
   appVersion: appVersion(),
+  lanPrinterSupported: true,
+});
+
+const lanPrinter = Object.freeze({
+  discover: () => ipcRenderer.invoke('commander:lan-printer:discover'),
+  probe: (host, port) => ipcRenderer.invoke('commander:lan-printer:probe', { host, port }),
+  printRaw: (host, port, bytes) => ipcRenderer.invoke('commander:lan-printer:print-raw', { host, port, bytes }),
 });
 
 contextBridge.exposeInMainWorld('clubCommanderDesktop', desktop);
+contextBridge.exposeInMainWorld('clubCommanderLanPrinter', lanPrinter);
 
 // Kept for pages written against the first wrapper: the same facts under the
 // old name, without the dead methods.

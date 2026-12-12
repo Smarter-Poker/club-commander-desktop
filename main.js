@@ -1,9 +1,10 @@
 'use strict';
 
-const { app, BrowserWindow, Menu, Tray, shell, dialog, session } = require('electron');
+const { app, BrowserWindow, Menu, Tray, shell, dialog, session, ipcMain } = require('electron');
 const { autoUpdater } = require('electron-updater');
 const path = require('path');
 const policy = require('./src/policy');
+const lanPrinter = require('./src/lanPrinter');
 
 // One running copy. Two instances would fight over the same profile directory
 // (and its stored sign-in); a second launch focuses the first instead.
@@ -323,6 +324,43 @@ function installSessionPolicy() {
   ses.setDevicePermissionHandler(() => false);
 }
 
+// --- LAN / Router Receipt Printer IPC (origin-gated, private RFC1918 only) --
+
+function assertTrustedIpcSender(event) {
+  const senderUrl = event && event.senderFrame && typeof event.senderFrame.url === 'string'
+    ? event.senderFrame.url
+    : '';
+  if (!policy.isAppUrl(senderUrl)) {
+    throw new Error('Unauthorized Sender Origin');
+  }
+}
+
+function installLanPrinterIpc() {
+  ipcMain.handle('commander:lan-printer:discover', async (event) => {
+    assertTrustedIpcSender(event);
+    return lanPrinter.discoverLanPrinters();
+  });
+
+  ipcMain.handle('commander:lan-printer:probe', async (event, params) => {
+    assertTrustedIpcSender(event);
+    const safeParams = params && typeof params === 'object' ? params : {};
+    return lanPrinter.probeLanPrinter({
+      host: safeParams.host,
+      port: safeParams.port,
+    });
+  });
+
+  ipcMain.handle('commander:lan-printer:print-raw', async (event, params) => {
+    assertTrustedIpcSender(event);
+    const safeParams = params && typeof params === 'object' ? params : {};
+    return lanPrinter.sendRawToLanPrinter({
+      host: safeParams.host,
+      port: safeParams.port,
+      bytes: safeParams.bytes,
+    });
+  });
+}
+
 // --- Auto-update ----------------------------------------------------------
 
 autoUpdater.autoDownload = true;
@@ -385,6 +423,7 @@ app.on('second-instance', () => {
 app.whenReady().then(() => {
   app.userAgentFallback = policy.sanitizeUserAgent(app.userAgentFallback);
   installSessionPolicy();
+  installLanPrinterIpc();
   createMenu();
   createWindow();
 
