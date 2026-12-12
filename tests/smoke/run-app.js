@@ -34,6 +34,12 @@ app.whenReady().then(() => {
         reason: (document.getElementById('offline-reason') || {}).textContent || '',
         retryLabel: (document.getElementById('retry') || {}).textContent || '',
         desktop: window.clubCommanderDesktop || null,
+        hasLanPrinterBridge: !!(
+          window.clubCommanderLanPrinter &&
+          typeof window.clubCommanderLanPrinter.discover === 'function' &&
+          typeof window.clubCommanderLanPrinter.probe === 'function' &&
+          typeof window.clubCommanderLanPrinter.printRaw === 'function'
+        ),
         hasRequire: typeof require !== 'undefined',
         hasNodeProcess: !!(window.process && window.process.versions && window.process.versions.node),
         hasElectronGlobals: typeof window.module !== 'undefined' || typeof window.Buffer === 'function' && typeof window.Buffer.from === 'function' && !!(window.process && window.process.binding),
@@ -42,6 +48,9 @@ app.whenReady().then(() => {
       // A web page may define its own process.env shim (Next.js does); a real
       // Node process has versions.node.
       if (report.page.hasRequire || report.page.hasNodeProcess || report.page.hasElectronGlobals) fail('Node globals visible to the page');
+      if (!report.page.desktop || report.page.desktop.lanPrinterSupported !== true || !report.page.hasLanPrinterBridge) {
+        fail('LAN printer bridge missing from preload');
+      }
       if (/Electron\//.test(report.page.ua)) fail('user agent still names Electron');
       const fromFile = report.url.startsWith('file:');
       if (process.env.SMOKE_EXPECT_OFFLINE === '1' && !(fromFile && report.page.offlineVisible)) fail('offline page not shown');
