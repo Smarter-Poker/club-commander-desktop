@@ -1,9 +1,9 @@
 'use strict';
 
-// Sandboxed preload. Exposes read-only desktop facts (plain structured-clone
-// safe values) plus the strictly allowlisted LAN/router thermal receipt printer
-// bridge (three fixed IPC invoke channels gated by policy.isAppUrl in main.js).
-// No Node APIs, no shell, no arbitrary IPC channels.
+// Sandboxed preload. Exposes read-only desktop facts plus the strictly
+// allowlisted LAN/router thermal receipt printer bridge (fixed IPC invoke
+// channels gated by policy.isAppUrl in main.js). No Node APIs, no shell,
+// no arbitrary IPC channels.
 const { contextBridge, ipcRenderer } = require('electron');
 
 const VERSION_FLAG = '--club-commander-version=';
@@ -15,22 +15,26 @@ function appVersion() {
   return /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version) ? version : '';
 }
 
-const desktop = Object.freeze({
-  isDesktopApp: true,
-  platform: String(process.platform),
-  appVersion: appVersion(),
-  lanPrinterSupported: true,
-  silentPrintSupported: true,
-  brotherQlSupported: true,
-});
-
 const lanPrinter = Object.freeze({
-  discover: (options) => ipcRenderer.invoke(
-    'commander:lan-printer:discover',
-    options && Array.isArray(options.extraSubnets) ? { extraSubnets: options.extraSubnets } : undefined
-  ),
+  discover: (options) => {
+    const payload = {};
+    if (options && Array.isArray(options.extraSubnets)) payload.extraSubnets = options.extraSubnets;
+    if (options && options.fastStarOnly === true) payload.fastStarOnly = true;
+    return ipcRenderer.invoke(
+      'commander:lan-printer:discover',
+      Object.keys(payload).length > 0 ? payload : undefined
+    );
+  },
   probe: (host, port) => ipcRenderer.invoke('commander:lan-printer:probe', { host, port }),
-  printRaw: (host, port, bytes) => ipcRenderer.invoke('commander:lan-printer:print-raw', { host, port, bytes }),
+  printRaw: (host, port, bytes, options) => ipcRenderer.invoke(
+    'commander:lan-printer:print-raw',
+    {
+      host,
+      port,
+      bytes,
+      ...(options && typeof options === 'object' && options.openDrawer === true ? { openDrawer: true } : {}),
+    }
+  ),
   listSystemPrinters: () => ipcRenderer.invoke('commander:lan-printer:list-system'),
   printSilent: (html, deviceName, options) => ipcRenderer.invoke(
     'commander:lan-printer:print-silent',
@@ -66,6 +70,26 @@ const lanPrinter = Object.freeze({
       : undefined
   ),
   getBrotherRollStatus: (host) => ipcRenderer.invoke('commander:lan-printer:brother-roll-status', { host }),
+  status: (host, port) => ipcRenderer.invoke(
+    'commander:lan-printer:status',
+    host && typeof host === 'object' ? { host: host.host, port: host.port } : { host, port }
+  ),
+  kickDrawer: (host, port) => ipcRenderer.invoke(
+    'commander:lan-printer:kick-drawer',
+    host && typeof host === 'object' ? { host: host.host, port: host.port } : { host, port }
+  ),
+});
+
+const desktop = Object.freeze({
+  isDesktopApp: true,
+  platform: String(process.platform),
+  appVersion: appVersion(),
+  lanPrinterSupported: true,
+  silentPrintSupported: true,
+  brotherQlSupported: true,
+  starStatusSupported: true,
+  cashDrawerKickSupported: true,
+  lanPrinter,
 });
 
 contextBridge.exposeInMainWorld('clubCommanderDesktop', desktop);

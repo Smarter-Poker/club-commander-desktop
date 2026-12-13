@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, Menu, Tray, shell, dialog, session, ipcMain } = require('electron');
+const { app, BrowserWindow, Menu, Tray, nativeImage, shell, dialog, session, ipcMain } = require('electron');
 const { autoUpdater } = require('electron-updater');
 const fs = require('fs');
 const path = require('path');
@@ -115,10 +115,11 @@ function createWindow() {
     showLocalPage(contents, 'crashed', { retry: contents.getURL(), reason: details && details.reason });
   });
 
-  // Windows and Linux keep running in the tray when the window is closed;
-  // a real quit (menu, tray, update install) sets isQuitting first.
+  // Keep the localhost companion print bridge (127.0.0.1:18100) running in the
+  // menu bar / system tray when the window is closed on macOS, Windows, and
+  // Linux; a real quit (menu, tray, update install) sets isQuitting first.
   mainWindow.on('close', (event) => {
-    if (process.platform !== 'darwin' && tray && !isQuitting) {
+    if (tray && !isQuitting && !process.env.CLUB_COMMANDER_SMOKE_TEST) {
       event.preventDefault();
       mainWindow.hide();
     }
@@ -136,7 +137,9 @@ function focusedContents() {
 
 function openInApp(url) {
   if (!mainWindow) createWindow();
+  if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
+  mainWindow.focus();
   mainWindow.webContents.loadURL(url).catch(() => {});
 }
 
@@ -328,20 +331,63 @@ function createMenu() {
 }
 
 function createTray() {
-  tray = new Tray(ICON_PATH);
-  tray.setToolTip('Club Commander');
-  tray.setContextMenu(
-    Menu.buildFromTemplate([
-      { label: 'Open Club Commander', click: () => { if (mainWindow) mainWindow.show(); else createWindow(); } },
-      { type: 'separator' },
-      { label: 'Quit Club Commander', click: () => app.quit() },
-    ])
-  );
-  tray.on('click', () => {
-    if (!mainWindow) return createWindow();
-    if (mainWindow.isVisible()) mainWindow.hide();
-    else mainWindow.show();
-  });
+  try {
+    const iconSize = process.platform === 'darwin' ? 18 : 16;
+    let trayIcon = nativeImage.createFromPath(ICON_PATH);
+    if (trayIcon && !trayIcon.isEmpty()) {
+      trayIcon = trayIcon.resize({ width: iconSize, height: iconSize });
+    } else {
+      trayIcon = ICON_PATH;
+    }
+    tray = new Tray(trayIcon);
+    tray.setToolTip('Club Commander');
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        {
+          label: 'Open Club Commander',
+          click: () => {
+            if (mainWindow) {
+              if (mainWindow.isMinimized()) mainWindow.restore();
+              mainWindow.show();
+              mainWindow.focus();
+            } else {
+              createWindow();
+            }
+          },
+        },
+        {
+          label: 'Open Print Station',
+          click: () => openInApp(policy.COMMANDER_PRINT_STATION_URL),
+        },
+        {
+          label: 'Print Bridge Active (127.0.0.1:18100)',
+          enabled: false,
+        },
+        { type: 'separator' },
+        {
+          label: 'Quit Club Commander',
+          click: () => {
+            isQuitting = true;
+            app.quit();
+          },
+        },
+      ])
+    );
+    if (process.platform !== 'darwin') {
+      tray.on('click', () => {
+        if (!mainWindow) return createWindow();
+        if (mainWindow.isVisible()) mainWindow.hide();
+        else {
+          if (mainWindow.isMinimized()) mainWindow.restore();
+          mainWindow.show();
+          mainWindow.focus();
+        }
+      });
+    }
+  } catch (err) {
+    tray = null;
+    console.warn('System tray unavailable:', err && err.message);
+  }
 }
 
 // --- Security: every webContents this app ever creates --------------------
@@ -483,7 +529,14 @@ function installLanPrinterIpc() {
     const extraSubnets = Array.isArray(safeParams.extraSubnets)
       ? safeParams.extraSubnets.slice(0, 4).filter((s) => typeof s === 'string')
       : undefined;
-    return lanPrinter.discoverLanPrinters(extraSubnets ? { extraSubnets } : undefined);
+    const fastStarOnly = safeParams.fastStarOnly === true;
+    const discoverOpts = (extraSubnets || fastStarOnly)
+      ? {
+          ...(extraSubnets ? { extraSubnets } : {}),
+          ...(fastStarOnly ? { fastStarOnly: true } : {}),
+        }
+      : undefined;
+    return lanPrinter.discoverLanPrinters(discoverOpts);
   });
 
   ipcMain.handle('commander:lan-printer:probe', async (event, params) => {
@@ -502,6 +555,7 @@ function installLanPrinterIpc() {
       host: safeParams.host,
       port: safeParams.port,
       bytes: safeParams.bytes,
+      openDrawer: safeParams.openDrawer === true,
     });
   });
 
@@ -554,6 +608,24 @@ function installLanPrinterIpc() {
     assertTrustedIpcSender(event);
     const safeParams = params && typeof params === 'object' ? params : {};
     return brotherQlPrinter.probeBrotherRollStatus({ host: safeParams.host });
+  });
+
+  ipcMain.handle('commander:lan-printer:status', async (event, params) => {
+    assertTrustedIpcSender(event);
+    const safeParams = params && typeof params === 'object' ? params : {};
+    return lanPrinter.queryStarPrinterStatus({
+      host: safeParams.host,
+      port: safeParams.port,
+    });
+  });
+
+  ipcMain.handle('commander:lan-printer:kick-drawer', async (event, params) => {
+    assertTrustedIpcSender(event);
+    const safeParams = params && typeof params === 'object' ? params : {};
+    return lanPrinter.kickCashDrawer({
+      host: safeParams.host,
+      port: safeParams.port,
+    });
   });
 }
 
@@ -647,14 +719,15 @@ app.whenReady().then(() => {
   installLocalPrintBridge();
   createMenu();
   createWindow();
-
-  if (process.platform !== 'darwin') {
-    createTray();
-  }
+  createTray();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
-    else if (mainWindow) mainWindow.show();
+    else if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
   });
 });
 
@@ -669,5 +742,5 @@ app.on('before-quit', () => {
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
+  if (process.platform !== 'darwin' && (!tray || isQuitting)) app.quit();
 });

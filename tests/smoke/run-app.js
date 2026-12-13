@@ -33,7 +33,16 @@ app.whenReady().then(() => {
         title: (document.querySelector('#offline h1') || {}).textContent || document.title,
         reason: (document.getElementById('offline-reason') || {}).textContent || '',
         retryLabel: (document.getElementById('retry') || {}).textContent || '',
-        desktop: window.clubCommanderDesktop || null,
+        desktop: window.clubCommanderDesktop ? {
+          isDesktopApp: window.clubCommanderDesktop.isDesktopApp,
+          platform: window.clubCommanderDesktop.platform,
+          appVersion: window.clubCommanderDesktop.appVersion,
+          lanPrinterSupported: window.clubCommanderDesktop.lanPrinterSupported,
+          silentPrintSupported: window.clubCommanderDesktop.silentPrintSupported,
+          brotherQlSupported: window.clubCommanderDesktop.brotherQlSupported,
+          starStatusSupported: window.clubCommanderDesktop.starStatusSupported,
+          cashDrawerKickSupported: window.clubCommanderDesktop.cashDrawerKickSupported,
+        } : null,
         hasLanPrinterBridge: !!(
           window.clubCommanderLanPrinter &&
           typeof window.clubCommanderLanPrinter.discover === 'function' &&
@@ -42,7 +51,13 @@ app.whenReady().then(() => {
           typeof window.clubCommanderLanPrinter.listSystemPrinters === 'function' &&
           typeof window.clubCommanderLanPrinter.printSilent === 'function' &&
           typeof window.clubCommanderLanPrinter.printBrotherQl === 'function' &&
-          typeof window.clubCommanderLanPrinter.getBrotherRollStatus === 'function'
+          typeof window.clubCommanderLanPrinter.getBrotherRollStatus === 'function' &&
+          typeof window.clubCommanderLanPrinter.status === 'function' &&
+          typeof window.clubCommanderLanPrinter.kickDrawer === 'function' &&
+          window.clubCommanderDesktop &&
+          window.clubCommanderDesktop.lanPrinter &&
+          typeof window.clubCommanderDesktop.lanPrinter.status === 'function' &&
+          typeof window.clubCommanderDesktop.lanPrinter.kickDrawer === 'function'
         ),
         hasRequire: typeof require !== 'undefined',
         hasNodeProcess: !!(window.process && window.process.versions && window.process.versions.node),

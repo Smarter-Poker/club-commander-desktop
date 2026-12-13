@@ -125,6 +125,12 @@ function createLocalPrintBridge(options = {}) {
   const printRawImpl = typeof options.printRaw === 'function'
     ? options.printRaw
     : (params) => lanPrinter.sendRawToLanPrinter(params);
+  const statusImpl = typeof options.status === 'function'
+    ? options.status
+    : (params) => lanPrinter.queryStarPrinterStatus(params);
+  const kickDrawerImpl = typeof options.kickDrawer === 'function'
+    ? options.kickDrawer
+    : (params) => lanPrinter.kickCashDrawer(params);
   const listSystemPrintersImpl = typeof options.listSystemPrinters === 'function'
     ? options.listSystemPrinters
     : async () => ({ ok: true, printers: [] });
@@ -210,6 +216,10 @@ function createLocalPrintBridge(options = {}) {
             silentPrintPageSize: true,
             brotherQlRaster: true,
             brotherRollStatus: true,
+            starStatus: true,
+            cashDrawerKick: true,
+            fifoQueue: true,
+            trayPersistence: true,
           },
         }, origin);
         return;
@@ -233,7 +243,14 @@ function createLocalPrintBridge(options = {}) {
         const extraSubnets = Array.isArray(body.extraSubnets)
           ? body.extraSubnets.slice(0, 4).filter((s) => typeof s === 'string')
           : undefined;
-        const result = await discoverImpl(extraSubnets ? { extraSubnets } : undefined);
+        const fastStarOnly = body.fastStarOnly === true;
+        const discoverParams = (extraSubnets || fastStarOnly)
+          ? {
+              ...(extraSubnets ? { extraSubnets } : {}),
+              ...(fastStarOnly ? { fastStarOnly: true } : {}),
+            }
+          : undefined;
+        const result = await discoverImpl(discoverParams);
         sendJson(res, 200, result, origin);
         return;
       }
@@ -244,6 +261,56 @@ function createLocalPrintBridge(options = {}) {
           host: body.host,
           port: body.port,
         });
+        sendJson(res, 200, result, origin);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/status') {
+        const body = await readJsonBody(req);
+        const host = lanPrinter.validateHost(body.host);
+        if (!host) {
+          sendJson(res, 400, {
+            ok: false,
+            online: false,
+            error: 'Enter A Valid Local Network IPv4 Address (192.168.x.x, 10.x.x.x, Or 172.16-31.x.x).',
+          }, origin);
+          return;
+        }
+        const port = lanPrinter.normalizePrinterPort(body.port);
+        if (port === null) {
+          sendJson(res, 400, {
+            ok: false,
+            online: false,
+            error: 'Printer Port Must Be Between 9100 And 9109.',
+          }, origin);
+          return;
+        }
+        const result = await statusImpl({ host, port });
+        sendJson(res, 200, result, origin);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/kick-drawer') {
+        const body = await readJsonBody(req);
+        const host = lanPrinter.validateHost(body.host);
+        if (!host) {
+          sendJson(res, 400, {
+            ok: false,
+            kicked: false,
+            error: 'Enter A Valid Local Network IPv4 Address (192.168.x.x, 10.x.x.x, Or 172.16-31.x.x).',
+          }, origin);
+          return;
+        }
+        const port = lanPrinter.normalizePrinterPort(body.port);
+        if (port === null) {
+          sendJson(res, 400, {
+            ok: false,
+            kicked: false,
+            error: 'Printer Port Must Be Between 9100 And 9109.',
+          }, origin);
+          return;
+        }
+        const result = await kickDrawerImpl({ host, port });
         sendJson(res, 200, result, origin);
         return;
       }
@@ -260,7 +327,11 @@ function createLocalPrintBridge(options = {}) {
           sendJson(res, 400, { ok: false, printed: false, error: 'Print Payload Is Empty.' }, origin);
           return;
         }
-        if (bytes.length > lanPrinter.MAX_RAW_PAYLOAD_BYTES) {
+        const openDrawer = body.openDrawer === true;
+        const maxUserBytes = openDrawer
+          ? lanPrinter.MAX_RAW_PAYLOAD_BYTES - lanPrinter.STAR_CASH_DRAWER_KICK_BYTES.length
+          : lanPrinter.MAX_RAW_PAYLOAD_BYTES;
+        if (bytes.length > maxUserBytes) {
           sendJson(res, 413, { ok: false, printed: false, error: 'Print Payload Exceeds 2 MB Limit.' }, origin);
           return;
         }
@@ -268,6 +339,7 @@ function createLocalPrintBridge(options = {}) {
           host: body.host,
           port: body.port,
           bytes,
+          ...(openDrawer ? { openDrawer: true } : {}),
         });
         sendJson(res, 200, result, origin);
         return;

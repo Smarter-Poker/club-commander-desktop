@@ -81,10 +81,18 @@ test('The sign-in survives restarts: default persistent session, no in-memory pa
   assert.match(mainJs, /requestSingleInstanceLock\(\)/);
 });
 
-test('Quitting from the tray or an update install is not swallowed by hide-to-tray', () => {
-  assert.match(mainJs, /tray && !isQuitting/);
+test('Quitting from the tray or an update install is not swallowed by hide-to-tray, and tray persistence is wired across macOS, Windows, and Linux', () => {
+  assert.match(mainJs, /tray && !isQuitting && !process\.env\.CLUB_COMMANDER_SMOKE_TEST/);
   assert.match(mainJs, /app\.on\('before-quit', \(\) => \{\s*isQuitting = true;/);
   assert.match(mainJs, /isQuitting = true;\s*autoUpdater\.quitAndInstall\(\)/);
+  assert.match(mainJs, /nativeImage\.createFromPath\(ICON_PATH\)/);
+  assert.match(mainJs, /process\.platform === 'darwin' \? 18 : 16/);
+  assert.match(mainJs, /label: 'Open Club Commander'/);
+  assert.match(mainJs, /label: 'Open Print Station'/);
+  assert.match(mainJs, /label: 'Print Bridge Active \(127\.0\.0\.1:18100\)'/);
+  assert.match(mainJs, /label: 'Quit Club Commander'/);
+  assert.match(mainJs, /createWindow\(\);\s*createTray\(\);/);
+  assert.match(mainJs, /app\.on\('activate',[\s\S]*?mainWindow\.show\(\)/);
 });
 
 test('The site failing to load shows the offline page with Retry', () => {
@@ -108,6 +116,8 @@ test('The preload exposes facts and strictly allowlisted LAN printer IPC only: n
     'commander:lan-printer:print-silent',
     'commander:lan-printer:print-brother-ql',
     'commander:lan-printer:brother-roll-status',
+    'commander:lan-printer:status',
+    'commander:lan-printer:kick-drawer',
   ]);
   // Every ipcRenderer.invoke call must use a static literal channel from the allowlist above.
   assert.equal((code.match(/ipcRenderer\.invoke\(/g) || []).length, invokedChannels.length);
@@ -123,7 +133,7 @@ test('The preload exposes facts and strictly allowlisted LAN printer IPC only: n
   const guardCalls = mainJs.match(/(?<!function\s)assertTrustedIpcSender\(event\);/g) || [];
   assert.equal(guardCalls.length, handledChannels.length);
   // Test-only loopback/port overrides must never be reachable from IPC handlers.
-  assert.doesNotMatch(mainJs, /_allowLoopbackForTest|_allowAnyPortForTest|_httpBannerPortForTest|_explicitHostsForTest|_udpPortForTest|_udpBroadcastTargetsForTest|_skipUdpForTest|_ippPortForTest|_sendRawForTest/);
+  assert.doesNotMatch(mainJs, /_allowLoopbackForTest|_allowAnyPortForTest|_httpBannerPortForTest|_explicitHostsForTest|_udpPortForTest|_udpBroadcastTargetsForTest|_skipUdpForTest|_arpOutputForTest|_skipArpForTest|_ippPortForTest|_sendRawForTest/);
 });
 
 test('Localhost companion print bridge is loopback-only, origin-locked, DNS-rebinding-safe, and wired in main.js', () => {
@@ -135,7 +145,7 @@ test('Localhost companion print bridge is loopback-only, origin-locked, DNS-rebi
   assert.match(bridgeJs, /Access-Control-Allow-Private-Network',\s*'true'/);
   assert.doesNotMatch(bridgeJs, /Access-Control-Allow-Origin['"],\s*['"]\*/);
   assert.doesNotMatch(bridgeJs, /0\.0\.0\.0/);
-  assert.doesNotMatch(bridgeJs, /_allowLoopbackForTest|_allowAnyPortForTest|_httpBannerPortForTest|_explicitHostsForTest|_ippPortForTest|_sendRawForTest/);
+  assert.doesNotMatch(bridgeJs, /_allowLoopbackForTest|_allowAnyPortForTest|_httpBannerPortForTest|_explicitHostsForTest|_arpOutputForTest|_skipArpForTest|_ippPortForTest|_sendRawForTest/);
   assert.match(mainJs, /installLocalPrintBridge\(\);/);
   assert.match(mainJs, /localBridge\.close\(\)/);
 });
@@ -194,7 +204,7 @@ test('#SmarterDesign: the local page uses the palette and no banned hue', () => 
 });
 
 function titleCase(label) {
-  return label.split(/\s+/).every((word) => /^[A-Z0-9]/.test(word));
+  return label.split(/\s+/).every((word) => /^\(?[A-Z0-9]/.test(word));
 }
 
 test('Every visible label is Title Case', () => {
@@ -255,6 +265,7 @@ test('Electron is a supported major and the lockfile agrees with package.json', 
   const installed = lock.packages['node_modules/electron'].version;
   const major = Number(installed.split('.')[0]);
   assert.ok(major >= 43, `Electron ${installed} is past end of support`);
+  assert.equal(pkg.version, '1.1.6');
   assert.equal(lock.version, pkg.version);
   assert.equal(lock.packages[''].version, pkg.version);
 });
