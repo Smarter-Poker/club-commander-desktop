@@ -417,3 +417,185 @@ test('Local print bridge serves enhanced /print-silent options, GET /brother-rol
     await bridge.close();
   }
 });
+
+test('Local print bridge serves v1.1.6 POS hardening capabilities, POST /status, POST /kick-drawer, openDrawer, and fastStarOnly with strict security bounds', async () => {
+  const received = { status: null, kickDrawer: null, printRaw: null, discover: null };
+  const bridge = createLocalPrintBridge({
+    version: '1.1.6',
+    discover: async (params) => {
+      received.discover = params;
+      return { ok: true, printers: [], fastPath: Boolean(params && params.fastStarOnly) };
+    },
+    status: async (params) => {
+      received.status = params;
+      return {
+        ok: true,
+        online: true,
+        statusSupported: true,
+        offline: false,
+        coverOpen: false,
+        paperOut: false,
+        paperLow: true,
+        cutterError: false,
+        drawerOpen: false,
+        host: params.host,
+        port: params.port,
+      };
+    },
+    kickDrawer: async (params) => {
+      received.kickDrawer = params;
+      return { ok: true, kicked: true, bytesWritten: 1, host: params.host, port: params.port };
+    },
+    printRaw: async (params) => {
+      received.printRaw = params;
+      return {
+        ok: true,
+        printed: true,
+        drawerKicked: Boolean(params.openDrawer),
+        bytesWritten: params.bytes.length + (params.openDrawer ? 1 : 0),
+        host: params.host,
+        port: params.port || 9100,
+      };
+    },
+  });
+
+  const started = await bridge.start(0);
+  const trustedOrigin = 'https://commander.smarter.poker';
+
+  try {
+    // 1. GET /health advertises all v1.1.6 POS hardening capabilities alongside Brother QL flags
+    const health = await requestJson(started.port, { path: '/health', headers: { Origin: trustedOrigin } });
+    assert.equal(health.status, 200);
+    assert.equal(health.json.version, '1.1.6');
+    assert.equal(health.json.capabilities.starStatus, true);
+    assert.equal(health.json.capabilities.cashDrawerKick, true);
+    assert.equal(health.json.capabilities.fifoQueue, true);
+    assert.equal(health.json.capabilities.trayPersistence, true);
+    assert.equal(health.json.capabilities.brotherQlRaster, true);
+    assert.equal(health.json.capabilities.brotherRollStatus, true);
+
+    // 2. POST /status returns 200 for trusted origin + RFC1918 host
+    const statusOk = await requestJson(started.port, {
+      method: 'POST',
+      path: '/status',
+      headers: { Origin: trustedOrigin },
+      body: { host: '192.168.0.89', port: 9100 },
+    });
+    assert.equal(statusOk.status, 200);
+    assert.equal(statusOk.json.ok, true);
+    assert.equal(statusOk.json.online, true);
+    assert.equal(statusOk.json.paperLow, true);
+    assert.deepEqual(received.status, { host: '192.168.0.89', port: 9100 });
+
+    // 3. POST /status returns 403 for missing or untrusted Origin
+    const statusNoOrigin = await requestJson(started.port, {
+      method: 'POST',
+      path: '/status',
+      body: { host: '192.168.0.89' },
+    });
+    assert.equal(statusNoOrigin.status, 403);
+    assert.equal(statusNoOrigin.headers['access-control-allow-origin'], undefined);
+
+    const statusEvilOrigin = await requestJson(started.port, {
+      method: 'POST',
+      path: '/status',
+      headers: { Origin: 'https://evil.example' },
+      body: { host: '192.168.0.89' },
+    });
+    assert.equal(statusEvilOrigin.status, 403);
+    assert.equal(statusEvilOrigin.headers['access-control-allow-origin'], undefined);
+
+    // 4. POST /status returns 400 for non-RFC1918 host or invalid port
+    for (const badBody of [
+      { host: '127.0.0.1' },
+      { host: '8.8.8.8' },
+      { host: '169.254.169.254' },
+      { host: '192.168.0.89', port: 80 },
+      {},
+    ]) {
+      const bad = await requestJson(started.port, {
+        method: 'POST',
+        path: '/status',
+        headers: { Origin: trustedOrigin },
+        body: badBody,
+      });
+      assert.equal(bad.status, 400, `POST /status ${JSON.stringify(badBody)} should return 400`);
+      assert.equal(bad.json.ok, false);
+    }
+
+    // 5. POST /kick-drawer returns 200 for trusted origin + RFC1918 host
+    const kickOk = await requestJson(started.port, {
+      method: 'POST',
+      path: '/kick-drawer',
+      headers: { Origin: trustedOrigin },
+      body: { host: '192.168.0.89' },
+    });
+    assert.equal(kickOk.status, 200);
+    assert.equal(kickOk.json.ok, true);
+    assert.equal(kickOk.json.kicked, true);
+    assert.deepEqual(received.kickDrawer, { host: '192.168.0.89', port: 9100 });
+
+    // 6. POST /kick-drawer returns 403 for missing or untrusted Origin
+    const kickNoOrigin = await requestJson(started.port, {
+      method: 'POST',
+      path: '/kick-drawer',
+      body: { host: '192.168.0.89' },
+    });
+    assert.equal(kickNoOrigin.status, 403);
+
+    const kickEvilOrigin = await requestJson(started.port, {
+      method: 'POST',
+      path: '/kick-drawer',
+      headers: { Origin: 'https://evil.example' },
+      body: { host: '192.168.0.89' },
+    });
+    assert.equal(kickEvilOrigin.status, 403);
+    assert.equal(kickEvilOrigin.headers['access-control-allow-origin'], undefined);
+
+    // 7. POST /kick-drawer returns 400 for non-RFC1918 host or invalid port
+    for (const badBody of [
+      { host: '127.0.0.1' },
+      { host: '8.8.8.8' },
+      { host: '169.254.169.254' },
+      { host: '192.168.0.89', port: 9110 },
+      {},
+    ]) {
+      const bad = await requestJson(started.port, {
+        method: 'POST',
+        path: '/kick-drawer',
+        headers: { Origin: trustedOrigin },
+        body: badBody,
+      });
+      assert.equal(bad.status, 400, `POST /kick-drawer ${JSON.stringify(badBody)} should return 400`);
+      assert.equal(bad.json.ok, false);
+    }
+
+    // 8. POST /print-raw forwards openDrawer: true
+    const rawWithDrawer = await requestJson(started.port, {
+      method: 'POST',
+      path: '/print-raw',
+      headers: { Origin: trustedOrigin },
+      body: {
+        host: '192.168.0.89',
+        port: 9100,
+        bytesBase64: Buffer.from([0x1b, 0x2a, 0x72, 0x52]).toString('base64'),
+        openDrawer: true,
+      },
+    });
+    assert.equal(rawWithDrawer.status, 200);
+    assert.equal(rawWithDrawer.json.drawerKicked, true);
+    assert.equal(received.printRaw.openDrawer, true);
+
+    // 9. POST /discover forwards fastStarOnly: true
+    const fastDisc = await requestJson(started.port, {
+      method: 'POST',
+      path: '/discover',
+      headers: { Origin: trustedOrigin },
+      body: { fastStarOnly: true },
+    });
+    assert.equal(fastDisc.status, 200);
+    assert.deepEqual(received.discover, { fastStarOnly: true });
+  } finally {
+    await bridge.close();
+  }
+});

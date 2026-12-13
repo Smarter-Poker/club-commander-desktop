@@ -373,3 +373,307 @@ test('buildSilentPrintOptions passes zero margins, copies, explicit pageSize whe
   });
   assert.equal('deviceName' in cr80NoDevice, false);
 });
+
+test('Serialized per-printer FIFO queue runs 3 simultaneous sendRawToLanPrinter calls strictly sequentially (max in-flight = 1, FIFO order)', async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const receivedOrder = [];
+
+  const tcpServer = net.createServer({ allowHalfOpen: true }, (socket) => {
+    inFlight += 1;
+    if (inFlight > maxInFlight) maxInFlight = inFlight;
+    const chunks = [];
+    socket.on('data', (chunk) => chunks.push(chunk));
+    socket.on('end', () => {
+      // Simulate single-session Star TSP100IIIW holding socket open while raster prints.
+      setTimeout(() => {
+        receivedOrder.push(Buffer.concat(chunks).toString('ascii'));
+        inFlight -= 1;
+        socket.end();
+      }, 45);
+    });
+  });
+
+  const tcpPort = await listenServer(tcpServer);
+  try {
+    const testOpts = {
+      _allowLoopbackForTest: true,
+      _allowAnyPortForTest: true,
+      closeGraceMs: 400,
+    };
+
+    const started = Date.now();
+    const [r1, r2, r3] = await Promise.all([
+      lanPrinter.sendRawToLanPrinter({ host: '127.0.0.1', port: tcpPort, bytes: Buffer.from('JOB-1') }, testOpts),
+      lanPrinter.sendRawToLanPrinter({ host: '127.0.0.1', port: tcpPort, bytes: Buffer.from('JOB-2') }, testOpts),
+      lanPrinter.sendRawToLanPrinter({ host: '127.0.0.1', port: tcpPort, bytes: Buffer.from('JOB-3') }, testOpts),
+    ]);
+    const elapsed = Date.now() - started;
+
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+    assert.equal(r3.ok, true);
+    assert.equal(maxInFlight, 1, 'TCP connections must never overlap on single-session printers');
+    assert.ok(elapsed >= 120, `3 sequential 45ms jobs should take >= 120ms (took ${elapsed}ms)`);
+    assert.deepEqual(receivedOrder, ['JOB-1', 'JOB-2', 'JOB-3'], 'FIFO execution order must be preserved');
+  } finally {
+    await closeServer(tcpServer);
+  }
+});
+
+test('enqueuePrinterTask isolates errors so a failed task never stalls subsequent queued tasks', async () => {
+  const key = 'test-queue-error-recovery:9100';
+  const order = [];
+  const p1 = lanPrinter.enqueuePrinterTask(key, async () => {
+    order.push('first');
+    throw new Error('simulated failure');
+  });
+  const p2 = lanPrinter.enqueuePrinterTask(key, async () => {
+    order.push('second');
+    return 'ok';
+  });
+
+  await assert.rejects(p1, /simulated failure/);
+  assert.equal(await p2, 'ok');
+  assert.deepEqual(order, ['first', 'second']);
+});
+
+test('parseStarAsbStatus accurately decodes online, paperOut, paperLow, coverOpen, cutterError, offline, drawerOpen, and invalid frames', () => {
+  const healthy = lanPrinter.parseStarAsbStatus(Buffer.from([0x23, 0x86, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]));
+  assert.equal(healthy.valid, true);
+  assert.equal(healthy.statusSupported, true);
+  assert.equal(healthy.online, true);
+  assert.equal(healthy.offline, false);
+  assert.equal(healthy.coverOpen, false);
+  assert.equal(healthy.paperOut, false);
+  assert.equal(healthy.paperLow, false);
+  assert.equal(healthy.cutterError, false);
+  assert.equal(healthy.drawerOpen, false);
+
+  const paperOut = lanPrinter.parseStarAsbStatus(Buffer.from([0x23, 0x86, 0x08, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00]));
+  assert.equal(paperOut.valid, true);
+  assert.equal(paperOut.paperOut, true);
+  assert.equal(paperOut.offline, true);
+  assert.equal(paperOut.online, false);
+
+  const paperLowInner = lanPrinter.parseStarAsbStatus(Buffer.from([0x23, 0x86, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00]));
+  assert.equal(paperLowInner.valid, true);
+  assert.equal(paperLowInner.paperLow, true);
+  assert.equal(paperLowInner.paperOut, false);
+  assert.equal(paperLowInner.online, true);
+
+  const paperLowOuter = lanPrinter.parseStarAsbStatus(Buffer.from([0x23, 0x86, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00]));
+  assert.equal(paperLowOuter.paperLow, true);
+
+  const coverOpen = lanPrinter.parseStarAsbStatus(Buffer.from([0x23, 0x86, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]));
+  assert.equal(coverOpen.coverOpen, true);
+  assert.equal(coverOpen.offline, true);
+  assert.equal(coverOpen.online, false);
+
+  const cutterError = lanPrinter.parseStarAsbStatus(Buffer.from([0x23, 0x86, 0x08, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]));
+  assert.equal(cutterError.cutterError, true);
+  assert.equal(cutterError.offline, true);
+
+  const drawerOpen = lanPrinter.parseStarAsbStatus(Buffer.from([0x23, 0x86, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]));
+  assert.equal(drawerOpen.drawerOpen, true);
+  assert.equal(drawerOpen.online, true);
+
+  const empty = lanPrinter.parseStarAsbStatus(Buffer.alloc(0));
+  assert.equal(empty.valid, false);
+  assert.equal(empty.statusSupported, false);
+
+  const garbage = lanPrinter.parseStarAsbStatus(Buffer.from([0x00, 0x00, 0x00, 0x00, 0x00, 0x00]));
+  assert.equal(garbage.valid, false);
+});
+
+test('queryStarPrinterStatus handles Star ASB replies, TCP-only fallback, unreachable ports, and SSRF rejections', async () => {
+  // 1. SSRF / boundary rejections without test overrides
+  const loopbackRefused = await lanPrinter.queryStarPrinterStatus('127.0.0.1', 9100);
+  assert.equal(loopbackRefused.ok, false);
+  assert.equal(loopbackRefused.online, false);
+
+  const metadataRefused = await lanPrinter.queryStarPrinterStatus('169.254.169.254', 9100);
+  assert.equal(metadataRefused.ok, false);
+
+  const publicRefused = await lanPrinter.queryStarPrinterStatus('8.8.8.8', 9100);
+  assert.equal(publicRefused.ok, false);
+
+  const badPortRefused = await lanPrinter.queryStarPrinterStatus('192.168.1.50', 80);
+  assert.equal(badPortRefused.ok, false);
+
+  // 2. Live Star ASB server returning paperLow + drawerOpen
+  let capturedRequest = null;
+  const asbServer = net.createServer((socket) => {
+    socket.on('data', (chunk) => {
+      capturedRequest = chunk;
+      // 9-byte Star TSP100III ASB reply: drawerOpen (0x04 in byte 2) + paperLow (0x04 in byte 5)
+      socket.write(Buffer.from([0x23, 0x86, 0x04, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00]));
+    });
+  });
+
+  // 3. Silent TCP server accepting connection but sending 0 ASB bytes (fallback)
+  const silentServer = net.createServer((socket) => {
+    socket.resume();
+  });
+
+  const asbPort = await listenServer(asbServer);
+  const silentPort = await listenServer(silentServer);
+  // Reserve and immediately close a server to get a guaranteed-unreachable loopback port.
+  const closedServer = net.createServer();
+  const unreachablePort = await listenServer(closedServer);
+  await closeServer(closedServer);
+
+  try {
+    const testOpts = { _allowLoopbackForTest: true, _allowAnyPortForTest: true };
+
+    const asbRes = await lanPrinter.queryStarPrinterStatus('127.0.0.1', asbPort, testOpts);
+    assert.deepEqual([...capturedRequest], [0x1b, 0x1e, 0x61, 0x01, 0x05]);
+    assert.equal(asbRes.ok, true);
+    assert.equal(asbRes.online, true);
+    assert.equal(asbRes.statusSupported, true);
+    assert.equal(asbRes.paperLow, true);
+    assert.equal(asbRes.drawerOpen, true);
+    assert.equal(asbRes.paperOut, false);
+    assert.equal(asbRes.coverOpen, false);
+    assert.equal(asbRes.cutterError, false);
+    assert.equal(asbRes.host, '127.0.0.1');
+    assert.equal(asbRes.port, asbPort);
+
+    const silentRes = await lanPrinter.queryStarPrinterStatus(
+      { host: '127.0.0.1', port: silentPort },
+      { ...testOpts, statusTimeoutMs: 120 }
+    );
+    assert.equal(silentRes.ok, true);
+    assert.equal(silentRes.online, true);
+    assert.equal(silentRes.statusSupported, false);
+    assert.equal(silentRes.coverOpen, false);
+    assert.equal(silentRes.paperOut, false);
+    assert.equal(silentRes.paperLow, false);
+    assert.equal(silentRes.cutterError, false);
+    assert.equal(silentRes.host, '127.0.0.1');
+    assert.equal(silentRes.port, silentPort);
+
+    const unreachableRes = await lanPrinter.queryStarPrinterStatus('127.0.0.1', unreachablePort, testOpts);
+    assert.equal(unreachableRes.ok, true);
+    assert.equal(unreachableRes.online, false);
+    assert.ok(typeof unreachableRes.error === 'string' && unreachableRes.error.length > 0);
+  } finally {
+    await Promise.all([closeServer(asbServer), closeServer(silentServer)]);
+  }
+});
+
+test('parseArpStarHosts extracts both Star Micronics OUIs (00:11:62 and 00:1D:12, including macOS dropped-zero format) and filters non-Star/non-RFC1918 entries', () => {
+  const mixedArpOutput = [
+    '? (192.168.0.1) at aa:bb:cc:dd:ee:ff on en0 ifscope [ethernet]',
+    '? (192.168.0.88) at 0:11:62:ab:cd:ef on en0 ifscope [ethernet]',
+    '? (192.168.0.89) at 0:1d:12:c9:4c:8e on en0 ifscope [ethernet]',
+    '  10.1.10.42          00-1D-12-11-22-33     dynamic',
+    '? (172.16.4.15) at 00:11:62:1:2:3 [ether] on eth0',
+    '? (8.8.8.8) at 00:11:62:aa:bb:cc on en0 ifscope [ethernet]',
+    '? (127.0.0.1) at 00:1d:12:aa:bb:cc on lo0',
+    '? (192.168.0.99) at (incomplete) on en0 ifscope [ethernet]',
+    '? (192.168.0.100) at 10:11:62:aa:bb:cc on en0 ifscope [ethernet]',
+    '? (192.168.0.89) at 00:1d:12:c9:4c:8e on en0 ifscope [ethernet]',
+  ].join('\n');
+
+  const hosts = lanPrinter.parseArpStarHosts(mixedArpOutput);
+  assert.deepEqual(hosts, [
+    { host: '192.168.0.88', mac: '00:11:62:ab:cd:ef' },
+    { host: '192.168.0.89', mac: '00:1d:12:c9:4c:8e' },
+    { host: '10.1.10.42', mac: '00:1d:12:11:22:33' },
+    { host: '172.16.4.15', mac: '00:11:62:01:02:03' },
+  ]);
+});
+
+test('discoverLanPrinters fastStarOnly returns Star ARP/UDP hits immediately in < 300ms without sweeping /24 targets', async () => {
+  const tcpServer = net.createServer((socket) => {
+    socket.end();
+  });
+  const httpServer = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end('<title>TSP143IIIW</title>');
+  });
+  const tcpPort = await listenServer(tcpServer);
+  const httpPort = await listenServer(httpServer);
+
+  try {
+    const started = Date.now();
+    const res = await lanPrinter.discoverLanPrinters({
+      fastStarOnly: true,
+      _allowLoopbackForTest: true,
+      _allowAnyPortForTest: true,
+      _httpBannerPortForTest: httpPort,
+      port: tcpPort,
+      _skipUdpForTest: true,
+      _arpOutputForTest: '? (127.0.0.1) at 0:1d:12:c9:4c:8e on en0 ifscope [ethernet]',
+      _explicitHostsForTest: ['192.168.254.1', '192.168.254.2'],
+      connectTimeoutMs: 200,
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(res.ok, true);
+    assert.equal(res.fastPath, true);
+    assert.equal(res.printers.length, 1);
+    assert.equal(res.printers[0].host, '127.0.0.1');
+    assert.equal(res.printers[0].isStarTsp100, true);
+    assert.equal(res.printers[0].model, 'TSP143IIIW');
+    assert.ok(elapsed < 300, `fastStarOnly should finish in < 300ms (took ${elapsed}ms)`);
+  } finally {
+    await Promise.all([closeServer(tcpServer), closeServer(httpServer)]);
+  }
+});
+
+test('kickCashDrawer and sendRawToLanPrinter(openDrawer: true) deliver exact 0x07 Star BEL byte and enforce RFC1918/port/2MB bounds', async () => {
+  assert.deepEqual([...lanPrinter.STAR_CASH_DRAWER_KICK_BYTES], [0x07]);
+
+  // Boundary enforcement without test overrides
+  assert.equal((await lanPrinter.kickCashDrawer('127.0.0.1', 9100)).ok, false);
+  assert.equal((await lanPrinter.kickCashDrawer('169.254.169.254', 9100)).ok, false);
+  assert.equal((await lanPrinter.kickCashDrawer('8.8.8.8', 9100)).ok, false);
+  assert.equal((await lanPrinter.kickCashDrawer('192.168.1.50', 80)).ok, false);
+  assert.equal((await lanPrinter.kickCashDrawer('192.168.1.50', 9110)).ok, false);
+
+  // 2 MiB exact payload + openDrawer: true exceeds 2 MiB and must be rejected
+  const maxPayload = Buffer.alloc(lanPrinter.MAX_RAW_PAYLOAD_BYTES, 0x41);
+  const oversized = await lanPrinter.sendRawToLanPrinter(
+    { host: '192.168.1.50', port: 9100, bytes: maxPayload, openDrawer: true }
+  );
+  assert.equal(oversized.ok, false);
+  assert.equal(oversized.printed, false);
+
+  const receivedPayloads = [];
+  const tcpServer = net.createServer((socket) => {
+    const chunks = [];
+    socket.on('data', (c) => chunks.push(c));
+    socket.on('end', () => {
+      receivedPayloads.push(Buffer.concat(chunks));
+      socket.end();
+    });
+  });
+  const tcpPort = await listenServer(tcpServer);
+
+  try {
+    const testOpts = { _allowLoopbackForTest: true, _allowAnyPortForTest: true };
+
+    const kickRes = await lanPrinter.kickCashDrawer('127.0.0.1', tcpPort, testOpts);
+    assert.equal(kickRes.ok, true);
+    assert.equal(kickRes.kicked, true);
+    assert.equal(kickRes.bytesWritten, 1);
+
+    const receiptBytes = Buffer.from([0x1b, 0x2a, 0x72, 0x52, 0x1b, 0x0c, 0x04]);
+    const printWithDrawer = await lanPrinter.sendRawToLanPrinter(
+      { host: '127.0.0.1', port: tcpPort, bytes: receiptBytes, openDrawer: true },
+      testOpts
+    );
+    assert.equal(printWithDrawer.ok, true);
+    assert.equal(printWithDrawer.printed, true);
+    assert.equal(printWithDrawer.drawerKicked, true);
+    assert.equal(printWithDrawer.bytesWritten, receiptBytes.length + 1);
+
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(receivedPayloads.length, 2);
+    assert.deepEqual([...receivedPayloads[0]], [0x07]);
+    assert.deepEqual([...receivedPayloads[1]], [...receiptBytes, 0x07]);
+  } finally {
+    await closeServer(tcpServer);
+  }
+});
