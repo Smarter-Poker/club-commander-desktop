@@ -335,10 +335,76 @@ function assertTrustedIpcSender(event) {
   }
 }
 
+function printReceiptHtmlSilently(html, deviceName) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let printWin = null;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      if (printWin && !printWin.isDestroyed()) {
+        try { printWin.destroy(); } catch { /* ignore */ }
+      }
+      resolve(result);
+    };
+
+    const hardTimer = setTimeout(() => {
+      finish({ ok: false, printed: false, error: 'Silent Print Timed Out.' });
+    }, 15000);
+
+    try {
+      printWin = new BrowserWindow({
+        show: false,
+        width: 320,
+        height: 640,
+        skipTaskbar: true,
+        autoHideMenuBar: true,
+        webPreferences: securePreferences({ javascript: false }),
+      });
+
+      const contents = printWin.webContents;
+      contents.once('did-fail-load', (_event, _code, desc) => {
+        finish({ ok: false, printed: false, error: `Silent Print Load Failed: ${desc || 'Error'}` });
+      });
+
+      contents.once('did-finish-load', () => {
+        const printOpts = {
+          silent: true,
+          printBackground: true,
+          ...(deviceName ? { deviceName } : {}),
+        };
+        contents.print(printOpts, (success, failureReason) => {
+          if (success) {
+            finish({ ok: true, printed: true, deviceName: deviceName || '' });
+          } else {
+            finish({
+              ok: false,
+              printed: false,
+              error: `Silent Print Failed: ${failureReason || 'Printer Unavailable'}`,
+            });
+          }
+        });
+      });
+
+      const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+      contents.loadURL(dataUrl).catch((err) => {
+        finish({ ok: false, printed: false, error: (err && err.message) || 'Silent Print Load Error' });
+      });
+    } catch (err) {
+      finish({ ok: false, printed: false, error: (err && err.message) || 'Silent Print Error' });
+    }
+  });
+}
+
 function installLanPrinterIpc() {
-  ipcMain.handle('commander:lan-printer:discover', async (event) => {
+  ipcMain.handle('commander:lan-printer:discover', async (event, params) => {
     assertTrustedIpcSender(event);
-    return lanPrinter.discoverLanPrinters();
+    const safeParams = params && typeof params === 'object' ? params : {};
+    const extraSubnets = Array.isArray(safeParams.extraSubnets)
+      ? safeParams.extraSubnets.slice(0, 4).filter((s) => typeof s === 'string')
+      : undefined;
+    return lanPrinter.discoverLanPrinters(extraSubnets ? { extraSubnets } : undefined);
   });
 
   ipcMain.handle('commander:lan-printer:probe', async (event, params) => {
@@ -358,6 +424,25 @@ function installLanPrinterIpc() {
       port: safeParams.port,
       bytes: safeParams.bytes,
     });
+  });
+
+  ipcMain.handle('commander:lan-printer:list-system', async (event) => {
+    assertTrustedIpcSender(event);
+    try {
+      const raw = await event.sender.getPrintersAsync();
+      return { ok: true, printers: lanPrinter.sanitizeSystemPrinterList(raw) };
+    } catch (err) {
+      return { ok: false, printers: [], error: (err && err.message) || 'Could Not List System Printers.' };
+    }
+  });
+
+  ipcMain.handle('commander:lan-printer:print-silent', async (event, params) => {
+    assertTrustedIpcSender(event);
+    const checked = lanPrinter.validateSilentPrintPayload(params);
+    if (!checked.ok) {
+      return { ok: false, printed: false, error: checked.error };
+    }
+    return printReceiptHtmlSilently(checked.html, checked.deviceName);
   });
 }
 

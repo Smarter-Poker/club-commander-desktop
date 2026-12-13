@@ -40,11 +40,15 @@ test('Every window uses the locked-down webPreferences', () => {
   ]) {
     assert.match(body, new RegExp(`\\b${key}: ${value},`), `${key} must be ${value}`);
   }
-  // Both the main window and every popup are built from it.
+  // Main window, every popup, and the silent receipt window all use securePreferences().
   assert.match(mainJs, /new BrowserWindow\(\{[\s\S]*?webPreferences: securePreferences\(/);
   assert.match(mainJs, /overrideBrowserWindowOptions: \{[\s\S]*?webPreferences: securePreferences\(\)/);
-  // No other webPreferences object anywhere.
-  assert.equal((mainJs.match(/webPreferences:/g) || []).length, 2);
+  assert.match(mainJs, /webPreferences: securePreferences\(\{ javascript: false \}\)/);
+  // Every webPreferences object in main.js must flow through securePreferences().
+  const wpSites = mainJs.match(/webPreferences:/g) || [];
+  const secureWpSites = mainJs.match(/webPreferences: securePreferences\(/g) || [];
+  assert.equal(wpSites.length, 3);
+  assert.equal(secureWpSites.length, wpSites.length);
   assert.doesNotMatch(mainJs, /enableBlinkFeatures|enableRemoteModule|@electron\/remote|allowRunningInsecureContent: true/);
 });
 
@@ -100,6 +104,8 @@ test('The preload exposes facts and strictly allowlisted LAN printer IPC only: n
     'commander:lan-printer:discover',
     'commander:lan-printer:probe',
     'commander:lan-printer:print-raw',
+    'commander:lan-printer:list-system',
+    'commander:lan-printer:print-silent',
   ]);
   // Every ipcRenderer.invoke call must use a static literal channel from the allowlist above.
   assert.equal((code.match(/ipcRenderer\.invoke\(/g) || []).length, invokedChannels.length);
@@ -115,7 +121,7 @@ test('The preload exposes facts and strictly allowlisted LAN printer IPC only: n
   const guardCalls = mainJs.match(/(?<!function\s)assertTrustedIpcSender\(event\);/g) || [];
   assert.equal(guardCalls.length, handledChannels.length);
   // Test-only loopback/port overrides must never be reachable from IPC handlers.
-  assert.doesNotMatch(mainJs, /_allowLoopbackForTest|_allowAnyPortForTest|_httpBannerPortForTest|_explicitHostsForTest/);
+  assert.doesNotMatch(mainJs, /_allowLoopbackForTest|_allowAnyPortForTest|_httpBannerPortForTest|_explicitHostsForTest|_udpPortForTest|_udpBroadcastTargetsForTest|_skipUdpForTest/);
 });
 
 test('The local page has a strict CSP whose script hash matches its one script', () => {
