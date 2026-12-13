@@ -124,6 +124,20 @@ test('The preload exposes facts and strictly allowlisted LAN printer IPC only: n
   assert.doesNotMatch(mainJs, /_allowLoopbackForTest|_allowAnyPortForTest|_httpBannerPortForTest|_explicitHostsForTest|_udpPortForTest|_udpBroadcastTargetsForTest|_skipUdpForTest/);
 });
 
+test('Localhost companion print bridge is loopback-only, origin-locked, DNS-rebinding-safe, and wired in main.js', () => {
+  const bridgeJs = read('src/localPrintBridge.js');
+  assert.match(bridgeJs, /LOCAL_BRIDGE_HOST\s*=\s*'127\.0\.0\.1'/);
+  assert.match(bridgeJs, /server\.listen\(port,\s*LOCAL_BRIDGE_HOST\)/);
+  assert.match(bridgeJs, /policy\.isAppUrl\(origin\)/);
+  assert.match(bridgeJs, /isValidLoopbackHostHeader\(hostHeader,\s*activePort\)/);
+  assert.match(bridgeJs, /Access-Control-Allow-Private-Network',\s*'true'/);
+  assert.doesNotMatch(bridgeJs, /Access-Control-Allow-Origin['"],\s*['"]\*/);
+  assert.doesNotMatch(bridgeJs, /0\.0\.0\.0/);
+  assert.doesNotMatch(bridgeJs, /_allowLoopbackForTest|_allowAnyPortForTest|_httpBannerPortForTest|_explicitHostsForTest/);
+  assert.match(mainJs, /installLocalPrintBridge\(\);/);
+  assert.match(mainJs, /localBridge\.close\(\)/);
+});
+
 test('The local page has a strict CSP whose script hash matches its one script', () => {
   const scripts = [...rendererHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)];
   assert.equal(scripts.length, 1);
@@ -193,7 +207,7 @@ test('Every visible label is Title Case', () => {
 
 test('No emoji in source', () => {
   const emoji = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{1F000}-\u{1F2FF}]/u;
-  for (const file of ['main.js', 'preload.js', 'src/policy.js', 'src/lanPrinter.js', 'renderer/index.html', 'electron-builder.yml']) {
+  for (const file of ['main.js', 'preload.js', 'src/policy.js', 'src/lanPrinter.js', 'src/localPrintBridge.js', 'renderer/index.html', 'electron-builder.yml']) {
     assert.doesNotMatch(read(file), emoji, file);
   }
 });
