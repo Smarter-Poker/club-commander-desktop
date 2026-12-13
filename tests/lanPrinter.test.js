@@ -286,10 +286,90 @@ test('sanitizeSystemPrinterList sorts Star TSP100III first and excludes office/l
   assert.equal(list[2].isThermalReceiptPrinter, false);
 });
 
-test('validateSilentPrintPayload enforces non-empty HTML, 512 KiB ceiling, and clean deviceName', () => {
-  assert.equal(lanPrinter.validateSilentPrintPayload({ html: '<html><body>OK</body></html>' }).ok, true);
-  assert.equal(lanPrinter.validateSilentPrintPayload({ html: '<html></html>', deviceName: 'Star TSP100III' }).deviceName, 'Star TSP100III');
+test('validateSilentPrintPayload enforces non-empty HTML, 512 KiB ceiling, clean deviceName, optional pageSizeMicrons, and clamped copies', () => {
+  const minimal = lanPrinter.validateSilentPrintPayload({ html: '<html><body>OK</body></html>' });
+  assert.equal(minimal.ok, true);
+  assert.equal(minimal.deviceName, '');
+  assert.equal(minimal.pageSizeMicrons, null);
+  assert.equal(minimal.copies, 1);
+
+  const withDevice = lanPrinter.validateSilentPrintPayload({ html: '<html></html>', deviceName: 'Star TSP100III' });
+  assert.equal(withDevice.ok, true);
+  assert.equal(withDevice.deviceName, 'Star TSP100III');
+  assert.equal(withDevice.pageSizeMicrons, null);
+  assert.equal(withDevice.copies, 1);
+
+  const brother62x48 = lanPrinter.validateSilentPrintPayload({
+    html: '<html><body>Sticker</body></html>',
+    deviceName: 'Brother_QL_820NWB',
+    pageSizeMicrons: { width: 62000, height: 48000 },
+    copies: 3,
+  });
+  assert.equal(brother62x48.ok, true);
+  assert.deepEqual(brother62x48.pageSizeMicrons, { width: 62000, height: 48000 });
+  assert.equal(brother62x48.copies, 3);
+
+  const cr80Clamped = lanPrinter.validateSilentPrintPayload({
+    html: '<html><body>Badge</body></html>',
+    pageSizeMicrons: { width: 86000, height: 54000 },
+    copies: 12,
+  });
+  assert.equal(cr80Clamped.ok, true);
+  assert.deepEqual(cr80Clamped.pageSizeMicrons, { width: 86000, height: 54000 });
+  assert.equal(cr80Clamped.copies, 5);
+
+  const lowCopiesClamped = lanPrinter.validateSilentPrintPayload({
+    html: '<p>One</p>',
+    copies: 0,
+  });
+  assert.equal(lowCopiesClamped.ok, true);
+  assert.equal(lowCopiesClamped.copies, 1);
+
   assert.equal(lanPrinter.validateSilentPrintPayload({ html: '' }).ok, false);
   assert.equal(lanPrinter.validateSilentPrintPayload({ html: 'x'.repeat(lanPrinter.MAX_SILENT_HTML_BYTES + 1) }).ok, false);
   assert.equal(lanPrinter.validateSilentPrintPayload({ html: '<p>Hi</p>', deviceName: 'Bad\nName' }).ok, false);
+  assert.equal(lanPrinter.validateSilentPrintPayload({ html: '<p>Hi</p>', pageSizeMicrons: { width: 500, height: 48000 } }).ok, false);
+  assert.equal(lanPrinter.validateSilentPrintPayload({ html: '<p>Hi</p>', pageSizeMicrons: { width: 62000, height: 999999 } }).ok, false);
+  assert.equal(lanPrinter.validateSilentPrintPayload({ html: '<p>Hi</p>', pageSizeMicrons: '62x48' }).ok, false);
+  assert.equal(lanPrinter.validateSilentPrintPayload({ html: '<p>Hi</p>', copies: 'two' }).ok, false);
+  assert.equal(lanPrinter.validateSilentPrintPayload({ html: '<p>Hi</p>', copies: true }).ok, false);
+});
+
+test('buildSilentPrintOptions passes zero margins, copies, explicit pageSize when provided, and preferCSSPageSize when omitted', () => {
+  const defaultOpts = lanPrinter.buildSilentPrintOptions('Star_TSP143III');
+  assert.deepEqual(defaultOpts, {
+    silent: true,
+    printBackground: true,
+    margins: { marginType: 'none' },
+    copies: 1,
+    deviceName: 'Star_TSP143III',
+    preferCSSPageSize: true,
+  });
+
+  const stickerOpts = lanPrinter.buildSilentPrintOptions('Brother_QL_820NWB', {
+    pageSizeMicrons: { width: 62000, height: 48000 },
+    copies: 2,
+  });
+  assert.deepEqual(stickerOpts, {
+    silent: true,
+    printBackground: true,
+    margins: { marginType: 'none' },
+    copies: 2,
+    deviceName: 'Brother_QL_820NWB',
+    pageSize: { width: 62000, height: 48000 },
+  });
+  assert.equal('preferCSSPageSize' in stickerOpts, false);
+
+  const cr80NoDevice = lanPrinter.buildSilentPrintOptions('', {
+    pageSizeMicrons: { width: 86000, height: 54000 },
+    copies: 9,
+  });
+  assert.deepEqual(cr80NoDevice, {
+    silent: true,
+    printBackground: true,
+    margins: { marginType: 'none' },
+    copies: 5,
+    pageSize: { width: 86000, height: 54000 },
+  });
+  assert.equal('deviceName' in cr80NoDevice, false);
 });

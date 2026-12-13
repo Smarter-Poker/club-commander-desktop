@@ -29,6 +29,10 @@ const MAX_PRINTER_PORT = 9109;
 const STAR_UDP_DISCOVERY_PORT = 22222;
 const MAX_RAW_PAYLOAD_BYTES = 2 * 1024 * 1024; // 2 MiB
 const MAX_SILENT_HTML_BYTES = 512 * 1024; // 512 KiB
+const MIN_PAGE_SIZE_MICRONS = 10000; // 10 mm
+const MAX_PAGE_SIZE_MICRONS = 500000; // 500 mm
+const MIN_SILENT_COPIES = 1;
+const MAX_SILENT_COPIES = 5;
 const MAX_BANNER_BYTES = 16 * 1024; // 16 KiB
 const DEFAULT_SCAN_CONCURRENCY = 32;
 const DEFAULT_SCAN_CONNECT_TIMEOUT_MS = 350;
@@ -564,7 +568,55 @@ function sanitizeSystemPrinterList(rawPrinters) {
 }
 
 /**
- * Validate a silent HTML receipt print request before handing to main.js.
+ * Normalize optional silent print copy count into a clamped integer 1..5.
+ * Returns null if the supplied value is not a valid finite number.
+ */
+function normalizeSilentCopies(raw) {
+  if (raw === undefined || raw === null || raw === '') return MIN_SILENT_COPIES;
+  if (typeof raw === 'boolean' || typeof raw === 'object') return null;
+  const num = typeof raw === 'number' ? raw : Number(String(raw).trim());
+  if (!Number.isFinite(num)) return null;
+  const intVal = Math.trunc(num);
+  return Math.max(MIN_SILENT_COPIES, Math.min(MAX_SILENT_COPIES, intVal));
+}
+
+/**
+ * Validate optional pageSizeMicrons ({ width, height } in microns, 10mm..500mm).
+ * Returns { ok: true, value: null | { width, height } } or { ok: false, error }.
+ */
+function normalizePageSizeMicrons(raw) {
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'Invalid Page Size Microns Object.' };
+  }
+  const w = typeof raw.width === 'number' ? raw.width : Number(raw.width);
+  const h = typeof raw.height === 'number' ? raw.height : Number(raw.height);
+  if (
+    !Number.isFinite(w) ||
+    !Number.isFinite(h) ||
+    w < MIN_PAGE_SIZE_MICRONS ||
+    w > MAX_PAGE_SIZE_MICRONS ||
+    h < MIN_PAGE_SIZE_MICRONS ||
+    h > MAX_PAGE_SIZE_MICRONS
+  ) {
+    return {
+      ok: false,
+      error: `Invalid Page Size Microns (Allowed: ${MIN_PAGE_SIZE_MICRONS}-${MAX_PAGE_SIZE_MICRONS}).`,
+    };
+  }
+  return {
+    ok: true,
+    value: {
+      width: Math.round(w),
+      height: Math.round(h),
+    },
+  };
+}
+
+/**
+ * Validate a silent HTML receipt/label print request before handing to main.js.
  */
 function validateSilentPrintPayload(params) {
   if (!params || typeof params !== 'object') {
@@ -583,7 +635,52 @@ function validateSilentPrintPayload(params) {
     }
     deviceName = params.deviceName.trim();
   }
-  return { ok: true, html: params.html, deviceName };
+  const pageSizeCheck = normalizePageSizeMicrons(params.pageSizeMicrons);
+  if (!pageSizeCheck.ok) {
+    return { ok: false, error: pageSizeCheck.error };
+  }
+  const copies = normalizeSilentCopies(params.copies);
+  if (copies === null) {
+    return { ok: false, error: 'Invalid Silent Print Copy Count.' };
+  }
+  return {
+    ok: true,
+    html: params.html,
+    deviceName,
+    pageSizeMicrons: pageSizeCheck.value,
+    copies,
+  };
+}
+
+/**
+ * Build the exact Electron webContents.print(...) options for silent printing.
+ * Always passes silent, printBackground, zero margins, and clamped copies;
+ * passes explicit micron pageSize when supplied or preferCSSPageSize otherwise.
+ */
+function buildSilentPrintOptions(deviceName, options) {
+  const safeOptions = options && typeof options === 'object' ? options : {};
+  const copies = normalizeSilentCopies(safeOptions.copies) || MIN_SILENT_COPIES;
+  const pageSizeCheck = normalizePageSizeMicrons(safeOptions.pageSizeMicrons);
+  const pageSizeMicrons = pageSizeCheck.ok ? pageSizeCheck.value : null;
+
+  const printOpts = {
+    silent: true,
+    printBackground: true,
+    margins: { marginType: 'none' },
+    copies,
+    ...(deviceName ? { deviceName } : {}),
+  };
+
+  if (pageSizeMicrons) {
+    printOpts.pageSize = {
+      width: pageSizeMicrons.width,
+      height: pageSizeMicrons.height,
+    };
+  } else {
+    printOpts.preferCSSPageSize = true;
+  }
+
+  return printOpts;
 }
 
 /**
@@ -817,14 +914,22 @@ module.exports = {
   STAR_UDP_DISCOVERY_PORT,
   MAX_RAW_PAYLOAD_BYTES,
   MAX_SILENT_HTML_BYTES,
+  MIN_PAGE_SIZE_MICRONS,
+  MAX_PAGE_SIZE_MICRONS,
+  MIN_SILENT_COPIES,
+  MAX_SILENT_COPIES,
   parseStrictIpv4,
   isPrivateLanIpv4,
+  validateHost,
   normalizePrivateSubnetPrefix,
   normalizePrinterPort,
   normalizePayloadBytes,
+  normalizeSilentCopies,
+  normalizePageSizeMicrons,
   identifyLanPrinterBanner,
   sanitizeSystemPrinterList,
   validateSilentPrintPayload,
+  buildSilentPrintOptions,
   localLanSubnets,
   discoverStarUdpPrinters,
   probeLanPrinter,

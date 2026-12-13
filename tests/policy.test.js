@@ -178,3 +178,18 @@ test('The allowlists are frozen', () => {
   assert.equal(Object.isFrozen(policy.AUTH_HOSTS), true);
   assert.equal(Object.isFrozen(policy.GRANTED_PERMISSIONS), true);
 });
+
+test('Auto-start login item settings are enabled only for packaged macOS/Windows outside CI and smoke runs', () => {
+  assert.equal(policy.shouldConfigureLoginItem({ isPackaged: true, platform: 'darwin', env: {} }), true);
+  assert.equal(policy.shouldConfigureLoginItem({ isPackaged: true, platform: 'win32', env: {} }), true);
+  assert.equal(policy.shouldConfigureLoginItem({ isPackaged: true, platform: 'linux', env: {} }), false);
+  assert.equal(policy.shouldConfigureLoginItem({ isPackaged: false, platform: 'darwin', env: {} }), false);
+  assert.equal(policy.shouldConfigureLoginItem({ isPackaged: false, platform: 'win32', env: {} }), false);
+  assert.equal(policy.shouldConfigureLoginItem({ isPackaged: true, platform: 'darwin', env: { CI: 'true' } }), false);
+  assert.equal(policy.shouldConfigureLoginItem({ isPackaged: true, platform: 'darwin', env: { GITHUB_ACTIONS: 'true' } }), false);
+  assert.equal(policy.shouldConfigureLoginItem({ isPackaged: true, platform: 'darwin', env: { SMOKE_EXPECT_APP: '1' } }), false);
+  assert.equal(policy.shouldConfigureLoginItem({ isPackaged: true, platform: 'darwin', env: { CLUB_COMMANDER_DISABLE_AUTOSTART: '1' } }), false);
+
+  assert.deepEqual(policy.buildLoginItemSettings(true), { openAtLogin: true, openAsHidden: true });
+  assert.deepEqual(policy.buildLoginItemSettings(false), { openAtLogin: false, openAsHidden: false });
+});

@@ -40,7 +40,9 @@ app.whenReady().then(() => {
           typeof window.clubCommanderLanPrinter.probe === 'function' &&
           typeof window.clubCommanderLanPrinter.printRaw === 'function' &&
           typeof window.clubCommanderLanPrinter.listSystemPrinters === 'function' &&
-          typeof window.clubCommanderLanPrinter.printSilent === 'function'
+          typeof window.clubCommanderLanPrinter.printSilent === 'function' &&
+          typeof window.clubCommanderLanPrinter.printBrotherQl === 'function' &&
+          typeof window.clubCommanderLanPrinter.getBrotherRollStatus === 'function'
         ),
         hasRequire: typeof require !== 'undefined',
         hasNodeProcess: !!(window.process && window.process.versions && window.process.versions.node),

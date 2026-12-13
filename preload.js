@@ -21,6 +21,7 @@ const desktop = Object.freeze({
   appVersion: appVersion(),
   lanPrinterSupported: true,
   silentPrintSupported: true,
+  brotherQlSupported: true,
 });
 
 const lanPrinter = Object.freeze({
@@ -31,7 +32,40 @@ const lanPrinter = Object.freeze({
   probe: (host, port) => ipcRenderer.invoke('commander:lan-printer:probe', { host, port }),
   printRaw: (host, port, bytes) => ipcRenderer.invoke('commander:lan-printer:print-raw', { host, port, bytes }),
   listSystemPrinters: () => ipcRenderer.invoke('commander:lan-printer:list-system'),
-  printSilent: (html, deviceName) => ipcRenderer.invoke('commander:lan-printer:print-silent', { html, deviceName }),
+  printSilent: (html, deviceName, options) => ipcRenderer.invoke(
+    'commander:lan-printer:print-silent',
+    {
+      html,
+      deviceName,
+      ...(options && typeof options === 'object'
+        ? { pageSizeMicrons: options.pageSizeMicrons, copies: options.copies }
+        : {}),
+    }
+  ),
+  printBrotherQl: (params) => ipcRenderer.invoke(
+    'commander:lan-printer:print-brother-ql',
+    params && typeof params === 'object'
+      ? {
+          host: params.host,
+          port: params.port,
+          copies: params.copies,
+          marginDots: params.marginDots,
+          mirrorX: params.mirrorX,
+          widthDots: params.widthDots,
+          heightDots: params.heightDots,
+          bitmapBase64: params.bitmapBase64,
+          bitmapBytes: params.bitmapBytes,
+          sticker: params.sticker,
+          memberName: params.memberName,
+          clubName: params.clubName,
+          tier: params.tier,
+          memberNumber: params.memberNumber,
+          qrCode: params.qrCode,
+          theme: params.theme,
+        }
+      : undefined
+  ),
+  getBrotherRollStatus: (host) => ipcRenderer.invoke('commander:lan-printer:brother-roll-status', { host }),
 });
 
 contextBridge.exposeInMainWorld('clubCommanderDesktop', desktop);

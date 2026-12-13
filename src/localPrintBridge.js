@@ -21,6 +21,7 @@
 const http = require('node:http');
 const policy = require('./policy');
 const lanPrinter = require('./lanPrinter');
+const brotherQlPrinter = require('./brotherQlPrinter');
 
 const LOCAL_BRIDGE_HOST = '127.0.0.1';
 const LOCAL_BRIDGE_PORT = 18100;
@@ -130,6 +131,37 @@ function createLocalPrintBridge(options = {}) {
   const printSilentImpl = typeof options.printSilent === 'function'
     ? options.printSilent
     : async () => ({ ok: false, printed: false, error: 'Silent OS Printing Unavailable.' });
+  const brotherRollStatusImpl = typeof options.brotherRollStatus === 'function'
+    ? options.brotherRollStatus
+    : (params) => brotherQlPrinter.probeBrotherRollStatus(params);
+  const printBrotherQlImpl = typeof options.printBrotherQl === 'function'
+    ? options.printBrotherQl
+    : async (checked) => {
+      const sendResult = await printRawImpl({
+        host: checked.host,
+        port: checked.port,
+        bytes: checked.bytes,
+      });
+      if (!sendResult || !sendResult.ok) {
+        return {
+          ok: false,
+          printed: false,
+          host: checked.host,
+          port: checked.port,
+          error: (sendResult && sendResult.error) || 'Brother QL Print Failed.',
+        };
+      }
+      return {
+        ok: true,
+        printed: true,
+        host: checked.host,
+        port: checked.port,
+        bytesWritten: sendResult.bytesWritten || sendResult.bytesSent || checked.bytes.length,
+        rasterLines: checked.rasterLines,
+        copies: checked.copies,
+        mode: checked.mode,
+      };
+    };
 
   let boundPort = Number.isInteger(options.port) ? options.port : LOCAL_BRIDGE_PORT;
 
@@ -156,13 +188,14 @@ function createLocalPrintBridge(options = {}) {
       return;
     }
 
-    let pathname = '/';
+    let parsedUrl;
     try {
-      pathname = new URL(req.url || '/', `http://127.0.0.1:${activePort}`).pathname;
+      parsedUrl = new URL(req.url || '/', `http://127.0.0.1:${activePort}`);
     } catch {
       sendJson(res, 400, { ok: false, error: 'Invalid Request Path.' }, origin);
       return;
     }
+    const pathname = parsedUrl.pathname;
 
     try {
       if (req.method === 'GET' && pathname === '/health') {
@@ -174,6 +207,9 @@ function createLocalPrintBridge(options = {}) {
             lanDiscovery: true,
             rawTcp9100: true,
             silentOsPrint: true,
+            silentPrintPageSize: true,
+            brotherQlRaster: true,
+            brotherRollStatus: true,
           },
         }, origin);
         return;
@@ -224,7 +260,7 @@ function createLocalPrintBridge(options = {}) {
           sendJson(res, 400, { ok: false, printed: false, error: 'Print Payload Is Empty.' }, origin);
           return;
         }
-        if (bytes.length > lanPrinter.MAX_PRINT_PAYLOAD_BYTES) {
+        if (bytes.length > lanPrinter.MAX_RAW_PAYLOAD_BYTES) {
           sendJson(res, 413, { ok: false, printed: false, error: 'Print Payload Exceeds 2 MB Limit.' }, origin);
           return;
         }
@@ -244,7 +280,44 @@ function createLocalPrintBridge(options = {}) {
           sendJson(res, 400, { ok: false, printed: false, error: checked.error }, origin);
           return;
         }
-        const result = await printSilentImpl(checked.html, checked.deviceName);
+        const result = await printSilentImpl(checked.html, checked.deviceName, {
+          pageSizeMicrons: checked.pageSizeMicrons,
+          copies: checked.copies,
+        });
+        sendJson(res, 200, result, origin);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/brother-roll-status') {
+        const rawHost = parsedUrl.searchParams.get('host');
+        const host = lanPrinter.validateHost(rawHost);
+        if (!host) {
+          const msg = 'Enter A Valid Local Network IPv4 Address (192.168.x.x, 10.x.x.x, Or 172.16-31.x.x).';
+          sendJson(res, 400, {
+            ok: false,
+            loadedWidthMm: null,
+            isContinuousRoll: false,
+            is62mm: false,
+            mediaReady: [],
+            warning: msg,
+            error: msg,
+          }, origin);
+          return;
+        }
+        const result = await brotherRollStatusImpl({ host });
+        sendJson(res, 200, result, origin);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/print-brother-ql') {
+        const body = await readJsonBody(req);
+        const checked = brotherQlPrinter.validateBrotherQlPayload(body);
+        if (!checked.ok) {
+          const status = /2 MiB/i.test(checked.error) ? 413 : 400;
+          sendJson(res, status, { ok: false, printed: false, error: checked.error }, origin);
+          return;
+        }
+        const result = await printBrotherQlImpl(checked, body);
         sendJson(res, 200, result, origin);
         return;
       }
