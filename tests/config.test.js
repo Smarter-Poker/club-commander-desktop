@@ -89,10 +89,20 @@ test('Quitting from the tray or an update install is not swallowed by hide-to-tr
   assert.match(mainJs, /process\.platform === 'darwin' \? 18 : 16/);
   assert.match(mainJs, /label: 'Open Club Commander'/);
   assert.match(mainJs, /label: 'Open Print Station'/);
-  assert.match(mainJs, /label: 'Print Bridge Active \(127\.0\.0\.1:18100\)'/);
+  assert.match(mainJs, /localBridgeStatusLabel = `Print Bridge Active \(\$\{res\.host\}:\$\{res\.port\}\)`/);
+  assert.match(mainJs, /updateTrayMenu\(\);/);
   assert.match(mainJs, /label: 'Quit Club Commander'/);
   assert.match(mainJs, /createWindow\(\);\s*createTray\(\);/);
   assert.match(mainJs, /app\.on\('activate',[\s\S]*?mainWindow\.show\(\)/);
+  // Silent OS printing is serialized per printer and dialogs guard against destroyed mainWindow
+  assert.match(mainJs, /lanPrinter\.enqueuePrinterTask\(queueKey,/);
+  assert.match(mainJs, /function dialogParent\(\)/);
+  assert.doesNotMatch(mainJs, /dialog\.showMessageBox\(mainWindow,/);
+  // Brother QL IPC forwards mediaWidthMm and mediaType consistently with localPrintBridge
+  assert.match(preloadJs, /mediaWidthMm: params\.mediaWidthMm/);
+  assert.match(preloadJs, /mediaType: params\.mediaType/);
+  assert.match(mainJs, /mediaWidthMm: safeParams\.mediaWidthMm/);
+  assert.match(mainJs, /mediaType: safeParams\.mediaType/);
 });
 
 test('The site failing to load shows the offline page with Retry', () => {
@@ -265,7 +275,7 @@ test('Electron is a supported major and the lockfile agrees with package.json', 
   const installed = lock.packages['node_modules/electron'].version;
   const major = Number(installed.split('.')[0]);
   assert.ok(major >= 43, `Electron ${installed} is past end of support`);
-  assert.equal(pkg.version, '1.1.6');
+  assert.equal(pkg.version, '1.1.7');
   assert.equal(lock.version, pkg.version);
   assert.equal(lock.packages[''].version, pkg.version);
 });

@@ -595,6 +595,23 @@ test('Local print bridge serves v1.1.6 POS hardening capabilities, POST /status,
     });
     assert.equal(fastDisc.status, 200);
     assert.deepEqual(received.discover, { fastStarOnly: true });
+
+    // 10. POST /print-raw strictly rejects malformed base64 and out-of-range byte arrays with 400
+    for (const badRawBody of [
+      { host: '192.168.0.89', port: 9100, bytesBase64: 'not!valid!base64' },
+      { host: '192.168.0.89', port: 9100, bytes: [300, -1, 10] },
+      { host: '192.168.0.89', port: 9100, bytes: ['bad'] },
+    ]) {
+      const badRaw = await requestJson(started.port, {
+        method: 'POST',
+        path: '/print-raw',
+        headers: { Origin: trustedOrigin },
+        body: badRawBody,
+      });
+      assert.equal(badRaw.status, 400, `malformed /print-raw ${JSON.stringify(badRawBody)} should return 400`);
+      assert.equal(badRaw.json.ok, false);
+      assert.equal(badRaw.json.printed, false);
+    }
   } finally {
     await bridge.close();
   }

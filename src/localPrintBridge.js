@@ -319,9 +319,26 @@ function createLocalPrintBridge(options = {}) {
         const body = await readJsonBody(req);
         let bytes = null;
         if (typeof body.bytesBase64 === 'string' && body.bytesBase64.length > 0) {
-          bytes = Buffer.from(body.bytesBase64, 'base64');
+          const compactB64 = body.bytesBase64.replace(/\s+/g, '');
+          if (compactB64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(compactB64)) {
+            sendJson(res, 400, { ok: false, printed: false, error: 'Invalid Base64 Print Payload.' }, origin);
+            return;
+          }
+          bytes = Buffer.from(compactB64, 'base64');
         } else if (Array.isArray(body.bytes)) {
-          bytes = Buffer.from(body.bytes);
+          if (body.bytes.length === 0) {
+            sendJson(res, 400, { ok: false, printed: false, error: 'Print Payload Is Empty.' }, origin);
+            return;
+          }
+          if (body.bytes.length > lanPrinter.MAX_RAW_PAYLOAD_BYTES) {
+            sendJson(res, 413, { ok: false, printed: false, error: 'Print Payload Exceeds 2 MB Limit.' }, origin);
+            return;
+          }
+          bytes = lanPrinter.normalizePayloadBytes(body.bytes);
+          if (!bytes) {
+            sendJson(res, 400, { ok: false, printed: false, error: 'Invalid Byte Array Print Payload.' }, origin);
+            return;
+          }
         }
         if (!bytes || bytes.length === 0) {
           sendJson(res, 400, { ok: false, printed: false, error: 'Print Payload Is Empty.' }, origin);

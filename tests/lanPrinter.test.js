@@ -677,3 +677,56 @@ test('kickCashDrawer and sendRawToLanPrinter(openDrawer: true) deliver exact 0x0
     await closeServer(tcpServer);
   }
 });
+
+test('probeLanPrinter falls back to Star ARP MAC OUI when port-80 HTTP banner is empty so manual IP entry still selects Star Graphic Mode', async () => {
+  const tcpServer = net.createServer((socket) => {
+    socket.on('data', () => {});
+    socket.on('end', () => socket.end());
+  });
+  // Silent HTTP server returning empty 200 body with no Star banner
+  const httpServer = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('');
+  });
+
+  const tcpPort = await listenServer(tcpServer);
+  const httpPort = await listenServer(httpServer);
+  try {
+    const probed = await lanPrinter.probeLanPrinter(
+      { host: '127.0.0.1', port: tcpPort },
+      {
+        _allowLoopbackForTest: true,
+        _allowAnyPortForTest: true,
+        _httpBannerPortForTest: httpPort,
+        _arpOutputForTest: '? (127.0.0.1) at 0:1d:12:c9:4c:8e on en0 ifscope [ethernet]',
+      }
+    );
+    assert.equal(probed.ok, true);
+    assert.equal(probed.reachable, true);
+    assert.equal(probed.printer.isStarTsp100, true);
+    assert.equal(probed.printer.protocol, 'star-graphic');
+    assert.equal(probed.printer.manufacturer, 'Star Micronics');
+  } finally {
+    await Promise.all([closeServer(tcpServer), closeServer(httpServer)]);
+  }
+});
+
+test('parseStarAsbStatus decodes real 11-byte TSP100IIIW ASB frames and rejects plain ASCII non-Star responses', () => {
+  const realTsp100iiiw = lanPrinter.parseStarAsbStatus(Buffer.from('2386000000000000000000', 'hex'));
+  assert.equal(realTsp100iiiw.valid, true);
+  assert.equal(realTsp100iiiw.statusSupported, true);
+  assert.equal(realTsp100iiiw.online, true);
+  assert.equal(realTsp100iiiw.coverOpen, false);
+  assert.equal(realTsp100iiiw.paperOut, false);
+  assert.equal(realTsp100iiiw.cutterError, false);
+
+  for (const fakeAscii of [
+    Buffer.from('OK\r\nREADY\r\n', 'ascii'),
+    Buffer.from('HTTP/1.1 400 Bad Request\r\n', 'ascii'),
+    Buffer.from('EPSON TM-T88V STATUS', 'ascii'),
+  ]) {
+    const parsed = lanPrinter.parseStarAsbStatus(fakeAscii);
+    assert.equal(parsed.valid, false, `ASCII frame "${fakeAscii.toString('ascii')}" must not match Star ASB`);
+    assert.equal(parsed.statusSupported, false);
+  }
+});
