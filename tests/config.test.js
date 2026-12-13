@@ -106,6 +106,8 @@ test('The preload exposes facts and strictly allowlisted LAN printer IPC only: n
     'commander:lan-printer:print-raw',
     'commander:lan-printer:list-system',
     'commander:lan-printer:print-silent',
+    'commander:lan-printer:print-brother-ql',
+    'commander:lan-printer:brother-roll-status',
   ]);
   // Every ipcRenderer.invoke call must use a static literal channel from the allowlist above.
   assert.equal((code.match(/ipcRenderer\.invoke\(/g) || []).length, invokedChannels.length);
@@ -114,14 +116,14 @@ test('The preload exposes facts and strictly allowlisted LAN printer IPC only: n
   assert.match(preloadJs, /Object\.freeze\(/);
   assert.doesNotMatch(preloadJs, /process\.versions\.electron/);
 
-  // Main process must register those exact three channels and gate every handler with policy.isAppUrl.
+  // Main process must register those exact channels and gate every handler with policy.isAppUrl.
   const handledChannels = [...mainJs.matchAll(/ipcMain\.handle\(\s*'([^']+)'/g)].map((m) => m[1]);
   assert.deepEqual(handledChannels, invokedChannels);
   assert.match(mainJs, /function assertTrustedIpcSender\(event\)[\s\S]*?policy\.isAppUrl\(senderUrl\)/);
   const guardCalls = mainJs.match(/(?<!function\s)assertTrustedIpcSender\(event\);/g) || [];
   assert.equal(guardCalls.length, handledChannels.length);
   // Test-only loopback/port overrides must never be reachable from IPC handlers.
-  assert.doesNotMatch(mainJs, /_allowLoopbackForTest|_allowAnyPortForTest|_httpBannerPortForTest|_explicitHostsForTest|_udpPortForTest|_udpBroadcastTargetsForTest|_skipUdpForTest/);
+  assert.doesNotMatch(mainJs, /_allowLoopbackForTest|_allowAnyPortForTest|_httpBannerPortForTest|_explicitHostsForTest|_udpPortForTest|_udpBroadcastTargetsForTest|_skipUdpForTest|_ippPortForTest|_sendRawForTest/);
 });
 
 test('Localhost companion print bridge is loopback-only, origin-locked, DNS-rebinding-safe, and wired in main.js', () => {
@@ -133,9 +135,17 @@ test('Localhost companion print bridge is loopback-only, origin-locked, DNS-rebi
   assert.match(bridgeJs, /Access-Control-Allow-Private-Network',\s*'true'/);
   assert.doesNotMatch(bridgeJs, /Access-Control-Allow-Origin['"],\s*['"]\*/);
   assert.doesNotMatch(bridgeJs, /0\.0\.0\.0/);
-  assert.doesNotMatch(bridgeJs, /_allowLoopbackForTest|_allowAnyPortForTest|_httpBannerPortForTest|_explicitHostsForTest/);
+  assert.doesNotMatch(bridgeJs, /_allowLoopbackForTest|_allowAnyPortForTest|_httpBannerPortForTest|_explicitHostsForTest|_ippPortForTest|_sendRawForTest/);
   assert.match(mainJs, /installLocalPrintBridge\(\);/);
   assert.match(mainJs, /localBridge\.close\(\)/);
+});
+
+test('Login item auto-start is strictly gated behind policy.shouldConfigureLoginItem so tests and CI never mutate host login items', () => {
+  assert.match(mainJs, /policy\.shouldConfigureLoginItem\(/);
+  assert.match(mainJs, /policy\.buildLoginItemSettings\(/);
+  const loginCalls = mainJs.match(/app\.setLoginItemSettings\(/g) || [];
+  assert.equal(loginCalls.length, 1, 'single guarded setLoginItemSettings call site');
+  assert.match(mainJs, /function setAutoStartEnabled\(enabled\)\s*\{\s*if \(!canManageLoginItem\(\)\) return;/);
 });
 
 test('The local page has a strict CSP whose script hash matches its one script', () => {
@@ -207,7 +217,7 @@ test('Every visible label is Title Case', () => {
 
 test('No emoji in source', () => {
   const emoji = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{1F000}-\u{1F2FF}]/u;
-  for (const file of ['main.js', 'preload.js', 'src/policy.js', 'src/lanPrinter.js', 'src/localPrintBridge.js', 'renderer/index.html', 'electron-builder.yml']) {
+  for (const file of ['main.js', 'preload.js', 'src/policy.js', 'src/lanPrinter.js', 'src/brotherQlPrinter.js', 'src/localPrintBridge.js', 'renderer/index.html', 'electron-builder.yml']) {
     assert.doesNotMatch(read(file), emoji, file);
   }
 });

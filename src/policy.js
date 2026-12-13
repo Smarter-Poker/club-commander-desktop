@@ -195,6 +195,36 @@ function retryTarget(failedUrl) {
   return isAppUrl(failedUrl) ? failedUrl : COMMANDER_START_URL;
 }
 
+/**
+ * Only packaged macOS and Windows desktop builds may configure OS login items.
+ * Unpackaged development runs, unit tests, Electron smoke runs, and CI never
+ * mutate host login-item settings.
+ */
+function shouldConfigureLoginItem(context) {
+  if (!context || context.isPackaged !== true) return false;
+  if (context.platform !== 'darwin' && context.platform !== 'win32') return false;
+  const env = context.env && typeof context.env === 'object' ? context.env : {};
+  if (
+    env.CI === 'true' ||
+    env.CI === '1' ||
+    env.GITHUB_ACTIONS === 'true' ||
+    env.SMOKE_EXPECT_APP === '1' ||
+    env.SMOKE_EXPECT_OFFLINE === '1' ||
+    env.CLUB_COMMANDER_DISABLE_AUTOSTART === '1'
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function buildLoginItemSettings(enabled) {
+  const on = Boolean(enabled);
+  return {
+    openAtLogin: on,
+    openAsHidden: on,
+  };
+}
+
 module.exports = {
   COMMANDER_START_URL,
   COMMANDER_PRINT_STATION_URL,
@@ -213,4 +243,6 @@ module.exports = {
   decidePermissionCheck,
   sanitizeUserAgent,
   retryTarget,
+  shouldConfigureLoginItem,
+  buildLoginItemSettings,
 };

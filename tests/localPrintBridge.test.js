@@ -248,3 +248,172 @@ test('Local print bridge serves OPTIONS PNA preflight, health, discover, probe, 
     await bridge.close();
   }
 });
+
+test('Local print bridge serves enhanced /print-silent options, GET /brother-roll-status, and POST /print-brother-ql', async () => {
+  const received = { silent: null, rollStatus: null, rawTcp: [] };
+  const bridge = createLocalPrintBridge({
+    version: '1.1.5',
+    printSilent: async (html, deviceName, options) => {
+      received.silent = { html, deviceName, options };
+      return { ok: true, printed: true, deviceName: deviceName || '', copies: options.copies };
+    },
+    brotherRollStatus: async (params) => {
+      received.rollStatus = params;
+      return {
+        ok: true,
+        host: params.host,
+        loadedWidthMm: 62,
+        isContinuousRoll: true,
+        is62mm: true,
+        mediaReady: ['roll_max_62x3000mm'],
+        printerModel: 'Brother QL-820NWB',
+        warning: null,
+      };
+    },
+    printRaw: async (params) => {
+      received.rawTcp.push(params);
+      return { ok: true, printed: true, bytesWritten: params.bytes.length, host: params.host, port: params.port || 9100 };
+    },
+  });
+
+  const started = await bridge.start(0);
+  const trustedOrigin = 'https://commander.smarter.poker';
+
+  try {
+    // 1. Health advertises Brother QL & silent page size capabilities
+    const health = await requestJson(started.port, { path: '/health', headers: { Origin: trustedOrigin } });
+    assert.equal(health.status, 200);
+    assert.equal(health.json.capabilities.silentPrintPageSize, true);
+    assert.equal(health.json.capabilities.brotherQlRaster, true);
+    assert.equal(health.json.capabilities.brotherRollStatus, true);
+
+    // 2. POST /print-silent forwards pageSizeMicrons and clamped copies
+    const silent62x48 = await requestJson(started.port, {
+      method: 'POST',
+      path: '/print-silent',
+      headers: { Origin: trustedOrigin },
+      body: {
+        html: '<html><body>Member Sticker</body></html>',
+        deviceName: 'Brother_QL_820NWB',
+        pageSizeMicrons: { width: 62000, height: 48000 },
+        copies: 2,
+      },
+    });
+    assert.equal(silent62x48.status, 200);
+    assert.equal(silent62x48.json.printed, true);
+    assert.equal(silent62x48.json.copies, 2);
+    assert.deepEqual(received.silent, {
+      html: '<html><body>Member Sticker</body></html>',
+      deviceName: 'Brother_QL_820NWB',
+      options: {
+        pageSizeMicrons: { width: 62000, height: 48000 },
+        copies: 2,
+      },
+    });
+
+    // 3. POST /print-silent rejects invalid pageSizeMicrons with 400
+    const badPageSize = await requestJson(started.port, {
+      method: 'POST',
+      path: '/print-silent',
+      headers: { Origin: trustedOrigin },
+      body: {
+        html: '<html><body>Sticker</body></html>',
+        pageSizeMicrons: { width: 100, height: 48000 },
+      },
+    });
+    assert.equal(badPageSize.status, 400);
+    assert.equal(badPageSize.json.printed, false);
+
+    // 4. GET /brother-roll-status queries IPP status for valid private LAN host
+    const rollOk = await requestJson(started.port, {
+      path: '/brother-roll-status?host=192.168.1.71',
+      headers: { Origin: trustedOrigin },
+    });
+    assert.equal(rollOk.status, 200);
+    assert.equal(rollOk.json.ok, true);
+    assert.equal(rollOk.json.loadedWidthMm, 62);
+    assert.equal(rollOk.json.isContinuousRoll, true);
+    assert.equal(rollOk.json.is62mm, true);
+    assert.equal(rollOk.json.warning, null);
+    assert.deepEqual(received.rollStatus, { host: '192.168.1.71' });
+
+    // 5. GET /brother-roll-status rejects missing, loopback, and public hosts with 400
+    for (const badPath of [
+      '/brother-roll-status',
+      '/brother-roll-status?host=127.0.0.1',
+      '/brother-roll-status?host=169.254.169.254',
+      '/brother-roll-status?host=8.8.8.8',
+    ]) {
+      const bad = await requestJson(started.port, { path: badPath, headers: { Origin: trustedOrigin } });
+      assert.equal(bad.status, 400, `${badPath} should return 400`);
+      assert.equal(bad.json.ok, false);
+    }
+
+    // 6. POST /print-brother-ql with structured sticker payload encodes Brother QL raster and sends via TCP 9100
+    const stickerRes = await requestJson(started.port, {
+      method: 'POST',
+      path: '/print-brother-ql',
+      headers: { Origin: trustedOrigin },
+      body: {
+        host: '192.168.1.71',
+        port: 9100,
+        memberName: 'Jordan Lee',
+        clubName: 'Smarter Poker Club',
+        tier: 'VIP',
+        memberNumber: 'SPC-7741',
+        qrCode: 'https://smarter.poker/m/SPC-7741',
+        theme: 'light',
+        copies: 1,
+      },
+    });
+    assert.equal(stickerRes.status, 200);
+    assert.equal(stickerRes.json.ok, true);
+    assert.equal(stickerRes.json.printed, true);
+    assert.equal(stickerRes.json.mode, 'sticker');
+    assert.equal(stickerRes.json.rasterLines, 567);
+    assert.equal(received.rawTcp.length, 1);
+    assert.equal(received.rawTcp[0].host, '192.168.1.71');
+    assert.equal(received.rawTcp[0].port, 9100);
+    assert.equal(received.rawTcp[0].bytes[received.rawTcp[0].bytes.length - 1], 0x1a);
+
+    // 7. POST /print-brother-ql with raw bitmapBase64
+    const rawBitmap = Buffer.alloc(90 * 2, 0xf0);
+    const bitmapRes = await requestJson(started.port, {
+      method: 'POST',
+      path: '/print-brother-ql',
+      headers: { Origin: trustedOrigin },
+      body: {
+        host: '192.168.1.71',
+        bitmapBase64: rawBitmap.toString('base64'),
+        widthDots: 720,
+        heightDots: 2,
+        copies: 2,
+      },
+    });
+    assert.equal(bitmapRes.status, 200);
+    assert.equal(bitmapRes.json.printed, true);
+    assert.equal(bitmapRes.json.mode, 'bitmap');
+    assert.equal(bitmapRes.json.rasterLines, 2);
+    assert.equal(bitmapRes.json.copies, 2);
+
+    // 8. POST /print-brother-ql rejects public IP and empty payload with 400
+    const badHost = await requestJson(started.port, {
+      method: 'POST',
+      path: '/print-brother-ql',
+      headers: { Origin: trustedOrigin },
+      body: { host: '8.8.8.8', memberName: 'Nope' },
+    });
+    assert.equal(badHost.status, 400);
+    assert.equal(badHost.json.printed, false);
+
+    // 9. Untrusted origin rejected on Brother endpoints with 403
+    const evilRoll = await requestJson(started.port, {
+      path: '/brother-roll-status?host=192.168.1.71',
+      headers: { Origin: 'https://evil.example' },
+    });
+    assert.equal(evilRoll.status, 403);
+    assert.equal(evilRoll.headers['access-control-allow-origin'], undefined);
+  } finally {
+    await bridge.close();
+  }
+});

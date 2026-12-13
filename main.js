@@ -2,9 +2,11 @@
 
 const { app, BrowserWindow, Menu, Tray, shell, dialog, session, ipcMain } = require('electron');
 const { autoUpdater } = require('electron-updater');
+const fs = require('fs');
 const path = require('path');
 const policy = require('./src/policy');
 const lanPrinter = require('./src/lanPrinter');
+const brotherQlPrinter = require('./src/brotherQlPrinter');
 const localPrintBridge = require('./src/localPrintBridge');
 
 // One running copy. Two instances would fight over the same profile directory
@@ -78,9 +80,14 @@ function createWindow() {
 
   // Splash first (renderer/index.html), then Commander. The splash stays on
   // screen until the first Commander page commits, so a slow network shows
-  // "Connecting" instead of an empty window.
+  // "Connecting" instead of an empty window. When launched hidden at login
+  // (packaged macOS/Windows auto-start for the local print bridge), keep the
+  // window hidden until the user opens it from Dock or Tray.
+  const startedHiddenAtLogin = isLaunchedHiddenAtLogin();
   mainWindow.once('ready-to-show', () => {
-    mainWindow.show();
+    if (!startedHiddenAtLogin) {
+      mainWindow.show();
+    }
     contents.loadURL(policy.COMMANDER_START_URL).catch(() => {});
     if (app.isPackaged) {
       autoUpdater.checkForUpdates().catch((err) => console.error('Update check failed:', err && err.message));
@@ -158,8 +165,71 @@ function checkForUpdatesManually() {
   });
 }
 
+function canManageLoginItem() {
+  return policy.shouldConfigureLoginItem({
+    isPackaged: app.isPackaged,
+    platform: process.platform,
+    env: process.env,
+  });
+}
+
+function loginItemStatePath() {
+  return path.join(app.getPath('userData'), 'login-item-state.json');
+}
+
+function isAutoStartEnabled() {
+  if (!canManageLoginItem()) return false;
+  try {
+    return Boolean(app.getLoginItemSettings().openAtLogin);
+  } catch {
+    return false;
+  }
+}
+
+function isLaunchedHiddenAtLogin() {
+  if (!canManageLoginItem()) return false;
+  try {
+    return Boolean(app.getLoginItemSettings().wasOpenedAsHidden);
+  } catch {
+    return false;
+  }
+}
+
+function setAutoStartEnabled(enabled) {
+  if (!canManageLoginItem()) return;
+  try {
+    app.setLoginItemSettings(policy.buildLoginItemSettings(enabled));
+    fs.writeFileSync(
+      loginItemStatePath(),
+      JSON.stringify({ initialized: true, openAtLogin: Boolean(enabled) }),
+      'utf8'
+    );
+  } catch (err) {
+    console.warn('Could not update login item settings:', err && err.message);
+  }
+}
+
+function configureLoginItem() {
+  if (!canManageLoginItem()) return;
+  try {
+    if (fs.existsSync(loginItemStatePath())) return;
+    setAutoStartEnabled(true);
+  } catch (err) {
+    console.warn('Could not initialize login item settings:', err && err.message);
+  }
+}
+
 function createMenu() {
   const isMac = process.platform === 'darwin';
+  const showLoginToggle = canManageLoginItem();
+  const loginToggleItem = {
+    label: 'Launch At Login',
+    type: 'checkbox',
+    checked: isAutoStartEnabled(),
+    click: (item) => {
+      setAutoStartEnabled(Boolean(item.checked));
+    },
+  };
   const template = [];
 
   if (isMac) {
@@ -168,6 +238,7 @@ function createMenu() {
       submenu: [
         { role: 'about', label: 'About Club Commander' },
         { label: 'Check For Updates', click: checkForUpdatesManually },
+        ...(showLoginToggle ? [{ type: 'separator' }, loginToggleItem] : []),
         { type: 'separator' },
         { role: 'services', label: 'Services' },
         { type: 'separator' },
@@ -188,6 +259,7 @@ function createMenu() {
         { label: 'Force Reload', accelerator: 'CmdOrCtrl+Shift+R', click: () => { const c = focusedContents(); if (c) c.reloadIgnoringCache(); } },
         { type: 'separator' },
         { label: 'Print', accelerator: 'CmdOrCtrl+P', click: () => { const c = focusedContents(); if (c) c.print(); } },
+        ...(!isMac && showLoginToggle ? [{ type: 'separator' }, loginToggleItem] : []),
         ...(isMac ? [{ type: 'separator' }, { role: 'close', label: 'Close Window' }] : [{ type: 'separator' }, { label: 'Quit', accelerator: 'Ctrl+Q', click: () => app.quit() }]),
       ],
     },
@@ -338,7 +410,7 @@ function assertTrustedIpcSender(event) {
   }
 }
 
-function printReceiptHtmlSilently(html, deviceName) {
+function printReceiptHtmlSilently(html, deviceName, options) {
   return new Promise((resolve) => {
     let settled = false;
     let printWin = null;
@@ -357,10 +429,19 @@ function printReceiptHtmlSilently(html, deviceName) {
     }, 15000);
 
     try {
+      const printOpts = lanPrinter.buildSilentPrintOptions(deviceName, options);
+      const pageMicrons = printOpts.pageSize || null;
+      const winWidth = pageMicrons
+        ? Math.max(120, Math.min(1600, Math.round((pageMicrons.width / 25400) * 96)))
+        : 320;
+      const winHeight = pageMicrons
+        ? Math.max(120, Math.min(1600, Math.round((pageMicrons.height / 25400) * 96)))
+        : 640;
+
       printWin = new BrowserWindow({
         show: false,
-        width: 320,
-        height: 640,
+        width: winWidth,
+        height: winHeight,
         skipTaskbar: true,
         autoHideMenuBar: true,
         webPreferences: securePreferences({ javascript: false }),
@@ -372,14 +453,9 @@ function printReceiptHtmlSilently(html, deviceName) {
       });
 
       contents.once('did-finish-load', () => {
-        const printOpts = {
-          silent: true,
-          printBackground: true,
-          ...(deviceName ? { deviceName } : {}),
-        };
         contents.print(printOpts, (success, failureReason) => {
           if (success) {
-            finish({ ok: true, printed: true, deviceName: deviceName || '' });
+            finish({ ok: true, printed: true, deviceName: deviceName || '', copies: printOpts.copies });
           } else {
             finish({
               ok: false,
@@ -445,7 +521,39 @@ function installLanPrinterIpc() {
     if (!checked.ok) {
       return { ok: false, printed: false, error: checked.error };
     }
-    return printReceiptHtmlSilently(checked.html, checked.deviceName);
+    return printReceiptHtmlSilently(checked.html, checked.deviceName, {
+      pageSizeMicrons: checked.pageSizeMicrons,
+      copies: checked.copies,
+    });
+  });
+
+  ipcMain.handle('commander:lan-printer:print-brother-ql', async (event, params) => {
+    assertTrustedIpcSender(event);
+    const safeParams = params && typeof params === 'object' ? params : {};
+    return brotherQlPrinter.printBrotherQl({
+      host: safeParams.host,
+      port: safeParams.port,
+      copies: safeParams.copies,
+      marginDots: safeParams.marginDots,
+      mirrorX: safeParams.mirrorX,
+      widthDots: safeParams.widthDots,
+      heightDots: safeParams.heightDots,
+      bitmapBase64: safeParams.bitmapBase64,
+      bitmapBytes: safeParams.bitmapBytes,
+      sticker: safeParams.sticker,
+      memberName: safeParams.memberName,
+      clubName: safeParams.clubName,
+      tier: safeParams.tier,
+      memberNumber: safeParams.memberNumber,
+      qrCode: safeParams.qrCode,
+      theme: safeParams.theme,
+    });
+  });
+
+  ipcMain.handle('commander:lan-printer:brother-roll-status', async (event, params) => {
+    assertTrustedIpcSender(event);
+    const safeParams = params && typeof params === 'object' ? params : {};
+    return brotherQlPrinter.probeBrotherRollStatus({ host: safeParams.host });
   });
 }
 
@@ -463,7 +571,7 @@ function installLocalPrintBridge() {
         return { ok: false, printers: [], error: (err && err.message) || 'Could Not List System Printers.' };
       }
     },
-    printSilent: (html, deviceName) => printReceiptHtmlSilently(html, deviceName),
+    printSilent: (html, deviceName, options) => printReceiptHtmlSilently(html, deviceName, options),
   });
   localBridge.start().then((res) => {
     if (!res.ok) {
@@ -533,6 +641,7 @@ app.on('second-instance', () => {
 
 app.whenReady().then(() => {
   app.userAgentFallback = policy.sanitizeUserAgent(app.userAgentFallback);
+  configureLoginItem();
   installSessionPolicy();
   installLanPrinterIpc();
   installLocalPrintBridge();
