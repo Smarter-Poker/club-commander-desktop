@@ -527,10 +527,11 @@ test('queryStarPrinterStatus handles Star ASB replies, TCP-only fallback, unreac
     const testOpts = { _allowLoopbackForTest: true, _allowAnyPortForTest: true };
 
     const asbRes = await lanPrinter.queryStarPrinterStatus('127.0.0.1', asbPort, testOpts);
-    assert.deepEqual([...capturedRequest], [0x1b, 0x1e, 0x61, 0x01, 0x05]);
+    assert.deepEqual([...capturedRequest], [0x1b, 0x06, 0x01]);
     assert.equal(asbRes.ok, true);
     assert.equal(asbRes.online, true);
     assert.equal(asbRes.statusSupported, true);
+    assert.equal(asbRes.statusSource, 'tcp-esc-ack');
     assert.equal(asbRes.paperLow, true);
     assert.equal(asbRes.drawerOpen, true);
     assert.equal(asbRes.paperOut, false);
@@ -728,5 +729,209 @@ test('parseStarAsbStatus decodes real 11-byte TSP100IIIW ASB frames and rejects 
     const parsed = lanPrinter.parseStarAsbStatus(fakeAscii);
     assert.equal(parsed.valid, false, `ASCII frame "${fakeAscii.toString('ascii')}" must not match Star ASB`);
     assert.equal(parsed.statusSupported, false);
+  }
+});
+
+test('parseStarHttpDeviceStatus and queryStarPrinterStatus decode Star TSP100III /html/prnstas.htm without port-9100 contention and fall back to legacy Star Line ASB', async () => {
+  const realPrnstasHtml = `
+    <title>Device Status | TSP100III Network Utility</title>
+    <dl class="settingList">
+      <dt>Status :</dt><dd><pre>Ready</pre></dd>
+      <dt>Raw Data:</dt>
+      <dd><pre>[23 86 00 00 00 04 00 00  00 00 00 -- -- -- -- --]</pre></dd>
+    </dl>
+  `;
+  const parsedHttp = lanPrinter.parseStarHttpDeviceStatus(realPrnstasHtml);
+  assert.equal(parsedHttp.valid, true);
+  assert.equal(parsedHttp.statusSupported, true);
+  assert.equal(parsedHttp.statusSource, 'http-prnstas');
+  assert.equal(parsedHttp.online, true);
+  assert.equal(parsedHttp.paperLow, true);
+  assert.equal(parsedHttp.paperOut, false);
+
+  const textOnlyHtml = `
+    <title>Device Status | TSP100III Network Utility</title>
+    <dt>Status :</dt><dd><pre>Cover Open\nReceipt Empty</pre></dd>
+  `;
+  const parsedText = lanPrinter.parseStarHttpDeviceStatus(textOnlyHtml);
+  assert.equal(parsedText.valid, true);
+  assert.equal(parsedText.statusSource, 'http-text');
+  assert.equal(parsedText.coverOpen, true);
+  assert.equal(parsedText.paperOut, true);
+  assert.equal(parsedText.online, false);
+
+  // Live HTTP /html/prnstas.htm server proves zero TCP 9100 connection is opened when HTTP succeeds
+  let tcpHits = 0;
+  const tcpServer = net.createServer((socket) => {
+    tcpHits += 1;
+    socket.end();
+  });
+  const httpServer = http.createServer((req, res) => {
+    if (req.url === '/html/prnstas.htm') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(realPrnstasHtml);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  // Legacy-only Star Line server that ignores ESC ACK SOH and replies only to ESC RS a 1 ENQ
+  const legacyChunks = [];
+  const legacyServer = net.createServer((socket) => {
+    socket.on('data', (chunk) => {
+      legacyChunks.push(chunk);
+      if (chunk.includes(0x05)) {
+        socket.write(Buffer.from([0x23, 0x86, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]));
+      }
+    });
+  });
+
+  const [tcpPort, httpPort, legacyPort] = await Promise.all([
+    listenServer(tcpServer),
+    listenServer(httpServer),
+    listenServer(legacyServer),
+  ]);
+
+  try {
+    const httpRes = await lanPrinter.queryStarPrinterStatus(
+      { host: '127.0.0.1', port: tcpPort },
+      { _allowLoopbackForTest: true, _allowAnyPortForTest: true, _httpStatusPortForTest: httpPort }
+    );
+    assert.equal(httpRes.ok, true);
+    assert.equal(httpRes.statusSupported, true);
+    assert.equal(httpRes.statusSource, 'http-prnstas');
+    assert.equal(httpRes.paperLow, true);
+    assert.equal(tcpHits, 0, 'HTTP /html/prnstas.htm must avoid touching single-session TCP 9100');
+
+    const legacyRes = await lanPrinter.queryStarPrinterStatus(
+      { host: '127.0.0.1', port: legacyPort },
+      { _allowLoopbackForTest: true, _allowAnyPortForTest: true, statusTimeoutMs: 300 }
+    );
+    assert.equal(legacyRes.ok, true);
+    assert.equal(legacyRes.statusSupported, true);
+    assert.equal(legacyRes.statusSource, 'tcp-star-asb');
+    assert.equal(legacyRes.online, true);
+    const allSent = Buffer.concat(legacyChunks);
+    assert.ok(allSent.includes(Buffer.from([0x1b, 0x06, 0x01])));
+    assert.ok(allSent.includes(Buffer.from([0x1b, 0x1e, 0x61, 0x01, 0x05])));
+  } finally {
+    await Promise.all([closeServer(tcpServer), closeServer(httpServer), closeServer(legacyServer)]);
+  }
+});
+
+test('sendRawBatchToLanPrinter streams multiple slips over ONE TCP connection with optional buzzer and drawer kick', async () => {
+  let connectionCount = 0;
+  const receivedChunks = [];
+  const tcpServer = net.createServer((socket) => {
+    connectionCount += 1;
+    socket.on('data', (c) => receivedChunks.push(c));
+    socket.on('end', () => socket.end());
+  });
+  const tcpPort = await listenServer(tcpServer);
+
+  try {
+    const testOpts = { _allowLoopbackForTest: true, _allowAnyPortForTest: true, closeGraceMs: 120 };
+    const s1 = Buffer.from([0x1b, 0x2a, 0x72, 0x52, 0x01, 0x1b, 0x0c, 0x04]);
+    const s2 = Buffer.from([0x1b, 0x2a, 0x72, 0x52, 0x02, 0x1b, 0x0c, 0x04]);
+    const s3 = Buffer.from([0x1b, 0x2a, 0x72, 0x52, 0x03, 0x1b, 0x0c, 0x04]);
+
+    const res = await lanPrinter.sendRawBatchToLanPrinter(
+      {
+        host: '127.0.0.1',
+        port: tcpPort,
+        payloads: [s1, s2, s3],
+        openDrawerOnLast: true,
+        buzzer: true,
+      },
+      testOpts
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.printed, true);
+    assert.equal(res.batch, true);
+    assert.equal(res.slipCount, 3);
+    assert.equal(res.drawerKicked, true);
+    assert.equal(res.buzzerTriggered, true);
+    assert.equal(connectionCount, 1, 'All 3 slips must be written over ONE TCP socket');
+
+    await new Promise((r) => setTimeout(r, 30));
+    const expected = Buffer.concat([s1, s2, s3, lanPrinter.STAR_BUZZER_BYTES, lanPrinter.STAR_CASH_DRAWER_KICK_BYTES]);
+    assert.deepEqual([...Buffer.concat(receivedChunks)], [...expected]);
+
+    // Rejects > 20 slips and empty batches
+    assert.equal((await lanPrinter.sendRawBatchToLanPrinter({ host: '192.168.0.80', payloads: [] })).ok, false);
+    assert.equal((await lanPrinter.sendRawBatchToLanPrinter({ host: '8.8.8.8', payloads: [s1] })).ok, false);
+  } finally {
+    await closeServer(tcpServer);
+  }
+});
+
+test('mDNS parser, savedHosts cross-VLAN discovery, Windows Star printer matching, and network diagnostics work cleanly', async () => {
+  // Build minimal RFC 6762 mDNS response with an A record for Star-TSP100III.local -> 192.168.10.55
+  const header = Buffer.from([0x00, 0x00, 0x84, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+  const name = Buffer.concat([
+    Buffer.from([14]), Buffer.from('Star-TSP100III'),
+    Buffer.from([5]), Buffer.from('local'),
+    Buffer.from([0]),
+  ]);
+  const rrA = Buffer.from([0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x04, 192, 168, 10, 55]);
+  const parsedMdns = lanPrinter.parseMdnsResponsePacket(Buffer.concat([header, name, rrA]));
+  assert.equal(parsedMdns.length, 1);
+  assert.equal(parsedMdns[0].host, '192.168.10.55');
+  assert.match(parsedMdns[0].banner, /Star-TSP100III/i);
+
+  // Windows Star spooler names + banner MAC/Firmware extraction
+  const winPrinters = lanPrinter.sanitizeSystemPrinterList([
+    { name: 'Microsoft Print to PDF', displayName: 'Microsoft Print to PDF', isDefault: true, status: 0 },
+    { name: 'Star TSP100 Cutter (TSP143)', displayName: 'Star TSP100 Cutter (TSP143)', isDefault: false, status: 0 },
+    { name: 'StarPRNT Thermal Desk', displayName: 'StarPRNT Thermal Desk', isDefault: false, status: 0 },
+  ]);
+  assert.equal(winPrinters[0].isStarTsp100, true);
+  assert.equal(winPrinters[1].isStarTsp100, true);
+  assert.equal(winPrinters[2].isThermalReceiptPrinter, false);
+
+  const metaBanner = lanPrinter.identifyLanPrinterBanner(
+    '<title>TSP100III Network Utility</title><dt>MAC Address :</dt><dd>00:1D:12:C9:4C:8E</dd><dd>Main F/W : V2.3</dd>',
+    '192.168.0.80',
+    9100
+  );
+  assert.equal(metaBanner.mac, '00:1D:12:C9:4C:8E');
+  assert.equal(metaBanner.firmware, 'V2.3');
+
+  // Cross-VLAN savedHosts + network diagnostics
+  const tcpServer = net.createServer((s) => {
+    s.resume();
+    s.end();
+  });
+  const tcpPort = await listenServer(tcpServer);
+  try {
+    const disc = await lanPrinter.discoverLanPrinters({
+      fastStarOnly: true,
+      savedHosts: ['127.0.0.1'],
+      _allowLoopbackForTest: true,
+      _allowAnyPortForTest: true,
+      port: tcpPort,
+      _skipUdpForTest: true,
+      _skipArpForTest: true,
+      _skipMdnsForTest: true,
+      _explicitHostsForTest: [],
+    });
+    assert.equal(disc.ok, true);
+    assert.equal(disc.fastPath, true);
+    assert.equal(disc.printers.length, 1);
+    assert.equal(disc.printers[0].host, '127.0.0.1');
+
+    const diag = await lanPrinter.runLanNetworkDiagnostics(
+      { host: '127.0.0.1', port: tcpPort },
+      { _allowLoopbackForTest: true, _allowAnyPortForTest: true, _platformForTest: 'win32', statusTimeoutMs: 80 }
+    );
+    assert.equal(diag.ok, true);
+    assert.equal(diag.platform, 'win32');
+    assert.equal(diag.target.tcpReachable, true);
+    assert.equal(typeof diag.target.tcpLatencyMs, 'number');
+
+    const badDiag = await lanPrinter.runLanNetworkDiagnostics({ host: '8.8.8.8' });
+    assert.equal(badDiag.ok, false);
+  } finally {
+    await closeServer(tcpServer);
   }
 });

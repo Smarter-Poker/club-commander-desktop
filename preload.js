@@ -19,6 +19,7 @@ const lanPrinter = Object.freeze({
   discover: (options) => {
     const payload = {};
     if (options && Array.isArray(options.extraSubnets)) payload.extraSubnets = options.extraSubnets;
+    if (options && Array.isArray(options.savedHosts)) payload.savedHosts = options.savedHosts;
     if (options && options.fastStarOnly === true) payload.fastStarOnly = true;
     return ipcRenderer.invoke(
       'commander:lan-printer:discover',
@@ -33,6 +34,21 @@ const lanPrinter = Object.freeze({
       port,
       bytes,
       ...(options && typeof options === 'object' && options.openDrawer === true ? { openDrawer: true } : {}),
+      ...(options && typeof options === 'object' && options.buzzer === true ? { buzzer: true } : {}),
+      ...(options && typeof options === 'object' && options.spoolOnFailure === true ? { spoolOnFailure: true } : {}),
+      ...(options && typeof options === 'object' && typeof options.title === 'string' ? { title: options.title } : {}),
+    }
+  ),
+  printRawBatch: (host, port, payloads, options) => ipcRenderer.invoke(
+    'commander:lan-printer:print-raw-batch',
+    {
+      host,
+      port,
+      payloads,
+      ...(options && typeof options === 'object' && options.openDrawerOnLast === true ? { openDrawerOnLast: true } : {}),
+      ...(options && typeof options === 'object' && options.buzzer === true ? { buzzer: true } : {}),
+      ...(options && typeof options === 'object' && options.spoolOnFailure === true ? { spoolOnFailure: true } : {}),
+      ...(options && typeof options === 'object' && typeof options.title === 'string' ? { title: options.title } : {}),
     }
   ),
   listSystemPrinters: () => ipcRenderer.invoke('commander:lan-printer:list-system'),
@@ -80,6 +96,13 @@ const lanPrinter = Object.freeze({
     'commander:lan-printer:kick-drawer',
     host && typeof host === 'object' ? { host: host.host, port: host.port } : { host, port }
   ),
+  listSpool: () => ipcRenderer.invoke('commander:lan-printer:spool-list'),
+  retrySpool: (id) => ipcRenderer.invoke('commander:lan-printer:spool-retry', id ? { id } : undefined),
+  dismissSpool: (id) => ipcRenderer.invoke('commander:lan-printer:spool-dismiss', { id }),
+  networkDiagnostics: (host, port) => ipcRenderer.invoke(
+    'commander:lan-printer:network-diagnostics',
+    host && typeof host === 'object' ? { host: host.host, port: host.port } : { host, port }
+  ),
 });
 
 const desktop = Object.freeze({
@@ -87,10 +110,16 @@ const desktop = Object.freeze({
   platform: String(process.platform),
   appVersion: appVersion(),
   lanPrinterSupported: true,
+  batchPrintSupported: true,
   silentPrintSupported: true,
   brotherQlSupported: true,
   starStatusSupported: true,
+  httpStarStatusSupported: true,
   cashDrawerKickSupported: true,
+  buzzerSupported: true,
+  diskSpoolSupported: true,
+  mdnsDiscoverySupported: true,
+  networkDiagnosticsSupported: true,
   lanPrinter,
 });
 
