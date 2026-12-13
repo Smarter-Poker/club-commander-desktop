@@ -5,6 +5,7 @@ const { autoUpdater } = require('electron-updater');
 const path = require('path');
 const policy = require('./src/policy');
 const lanPrinter = require('./src/lanPrinter');
+const localPrintBridge = require('./src/localPrintBridge');
 
 // One running copy. Two instances would fight over the same profile directory
 // (and its stored sign-in); a second launch focuses the first instead.
@@ -14,6 +15,7 @@ if (!app.requestSingleInstanceLock()) {
 
 let mainWindow = null;
 let tray = null;
+let localBridge = null;
 let isQuitting = false;
 let manualUpdateCheck = false;
 // Set while a local page (splash, offline, crashed) is showing, so the next
@@ -207,6 +209,7 @@ function createMenu() {
         { label: 'Back', accelerator: isMac ? 'Cmd+[' : 'Alt+Left', click: () => { const c = focusedContents(); if (c && c.navigationHistory.canGoBack()) c.navigationHistory.goBack(); } },
         { label: 'Forward', accelerator: isMac ? 'Cmd+]' : 'Alt+Right', click: () => { const c = focusedContents(); if (c && c.navigationHistory.canGoForward()) c.navigationHistory.goForward(); } },
         { label: 'Go To Commander Home', click: () => openInApp(policy.COMMANDER_START_URL) },
+        { label: 'Open Print Station', accelerator: 'CmdOrCtrl+Shift+P', click: () => openInApp(policy.COMMANDER_PRINT_STATION_URL) },
         { type: 'separator' },
         { role: 'resetZoom', label: 'Actual Size' },
         { role: 'zoomIn', label: 'Zoom In' },
@@ -446,6 +449,29 @@ function installLanPrinterIpc() {
   });
 }
 
+function installLocalPrintBridge() {
+  localBridge = localPrintBridge.createLocalPrintBridge({
+    version: app.getVersion(),
+    listSystemPrinters: async () => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        return { ok: true, printers: [] };
+      }
+      try {
+        const raw = await mainWindow.webContents.getPrintersAsync();
+        return { ok: true, printers: lanPrinter.sanitizeSystemPrinterList(raw) };
+      } catch (err) {
+        return { ok: false, printers: [], error: (err && err.message) || 'Could Not List System Printers.' };
+      }
+    },
+    printSilent: (html, deviceName) => printReceiptHtmlSilently(html, deviceName),
+  });
+  localBridge.start().then((res) => {
+    if (!res.ok) {
+      console.warn('Local print bridge did not start:', res.error);
+    }
+  });
+}
+
 // --- Auto-update ----------------------------------------------------------
 
 autoUpdater.autoDownload = true;
@@ -509,6 +535,7 @@ app.whenReady().then(() => {
   app.userAgentFallback = policy.sanitizeUserAgent(app.userAgentFallback);
   installSessionPolicy();
   installLanPrinterIpc();
+  installLocalPrintBridge();
   createMenu();
   createWindow();
 
@@ -524,6 +551,9 @@ app.whenReady().then(() => {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  if (localBridge) {
+    localBridge.close().catch(() => {});
+  }
   // The sign-in lives in the default (persistent) session; make sure its
   // cookies reach disk before the process exits.
   session.defaultSession.cookies.flushStore().catch(() => {});

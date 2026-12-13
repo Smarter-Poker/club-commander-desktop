@@ -16,6 +16,7 @@
  */
 
 const COMMANDER_START_URL = 'https://smarter.poker/commander/login';
+const COMMANDER_PRINT_STATION_URL = 'https://commander.smarter.poker/commander/print-station';
 const COMMANDER_DOCS_URL = 'https://smarter.poker/commander/docs';
 const HELP_CENTER_URL = 'https://smarter.poker/hub/help';
 const SUPPORT_EMAIL_URL = 'mailto:support@smarter.poker';
@@ -196,6 +197,7 @@ function retryTarget(failedUrl) {
 
 module.exports = {
   COMMANDER_START_URL,
+  COMMANDER_PRINT_STATION_URL,
   COMMANDER_DOCS_URL,
   HELP_CENTER_URL,
   SUPPORT_EMAIL_URL,

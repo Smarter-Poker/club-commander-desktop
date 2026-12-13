@@ -1,0 +1,300 @@
+'use strict';
+
+/**
+ * Localhost Companion Print Bridge for Club Commander Desktop.
+ *
+ * Binds strictly to IPv4 loopback (127.0.0.1:18100) so ordinary web browsers
+ * running https://commander.smarter.poker or https://smarter.poker on the same
+ * workstation can use the exact same Star TSP100III Router/LAN discovery,
+ * raw TCP port-9100 printing, and zero-dialog silent OS receipt printing
+ * available inside the Club Commander Desktop window.
+ *
+ * Security boundaries (fail-closed):
+ *  - Bound strictly to 127.0.0.1 (never reachable from other devices on the LAN)
+ *  - DNS-rebinding defense: Host header must match 127.0.0.1:<port> or localhost:<port>
+ *  - Strict Origin allowlist via policy.isAppUrl (smarter.poker / commander.smarter.poker only)
+ *  - Never emits Access-Control-Allow-Origin: *
+ *  - Delegates every LAN operation to src/lanPrinter.js (RFC1918 IPv4 + ports 9100..9109 + 2 MB cap)
+ *  - Delegates silent OS print to the caller's JavaScript-disabled hidden print window
+ */
+
+const http = require('node:http');
+const policy = require('./policy');
+const lanPrinter = require('./lanPrinter');
+
+const LOCAL_BRIDGE_HOST = '127.0.0.1';
+const LOCAL_BRIDGE_PORT = 18100;
+const MAX_JSON_BODY_BYTES = 3 * 1024 * 1024; // Accommodates 2 MB base64-encoded thermal raster
+const REQUEST_TIMEOUT_MS = 15000;
+
+function isTrustedBridgeOrigin(origin) {
+  if (typeof origin !== 'string' || origin.length === 0) return false;
+  let parsed;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (parsed.origin !== origin) return false;
+  return policy.isAppUrl(origin);
+}
+
+function isValidLoopbackHostHeader(hostHeader, expectedPort) {
+  if (typeof hostHeader !== 'string' || hostHeader.length === 0) return false;
+  const normalized = hostHeader.trim().toLowerCase();
+  const port = Number(expectedPort);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  return normalized === `127.0.0.1:${port}` || normalized === `localhost:${port}`;
+}
+
+function setSecurityHeaders(res, trustedOrigin) {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Vary', 'Origin, Access-Control-Request-Private-Network');
+  if (trustedOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', trustedOrigin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  }
+}
+
+function sendJson(res, statusCode, payload, trustedOrigin) {
+  setSecurityHeaders(res, trustedOrigin);
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.statusCode = statusCode;
+  res.end(JSON.stringify(payload));
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+
+    const fail = (status, message) => {
+      if (settled) return;
+      settled = true;
+      const err = new Error(message);
+      err.statusCode = status;
+      reject(err);
+    };
+
+    req.on('data', (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > MAX_JSON_BODY_BYTES) {
+        fail(413, 'Request Body Exceeds Maximum Size.');
+        req.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      if (total === 0) {
+        resolve({});
+        return;
+      }
+      const raw = Buffer.concat(chunks, total).toString('utf8');
+      try {
+        const parsed = JSON.parse(raw);
+        resolve(parsed && typeof parsed === 'object' ? parsed : {});
+      } catch {
+        const err = new Error('Invalid JSON Payload.');
+        err.statusCode = 400;
+        reject(err);
+      }
+    });
+
+    req.on('error', () => fail(400, 'Request Stream Failed.'));
+  });
+}
+
+function createLocalPrintBridge(options = {}) {
+  const version = typeof options.version === 'string' && options.version ? options.version : '0.0.0';
+  const discoverImpl = typeof options.discover === 'function'
+    ? options.discover
+    : (params) => lanPrinter.discoverLanPrinters(params);
+  const probeImpl = typeof options.probe === 'function'
+    ? options.probe
+    : (params) => lanPrinter.probeLanPrinter(params);
+  const printRawImpl = typeof options.printRaw === 'function'
+    ? options.printRaw
+    : (params) => lanPrinter.sendRawToLanPrinter(params);
+  const listSystemPrintersImpl = typeof options.listSystemPrinters === 'function'
+    ? options.listSystemPrinters
+    : async () => ({ ok: true, printers: [] });
+  const printSilentImpl = typeof options.printSilent === 'function'
+    ? options.printSilent
+    : async () => ({ ok: false, printed: false, error: 'Silent OS Printing Unavailable.' });
+
+  let boundPort = Number.isInteger(options.port) ? options.port : LOCAL_BRIDGE_PORT;
+
+  const server = http.createServer(async (req, res) => {
+    const addr = server.address();
+    const activePort = addr && typeof addr === 'object' ? addr.port : boundPort;
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const hostHeader = typeof req.headers.host === 'string' ? req.headers.host : '';
+
+    if (!isValidLoopbackHostHeader(hostHeader, activePort)) {
+      sendJson(res, 403, { ok: false, error: 'Invalid Host Header.' }, null);
+      return;
+    }
+
+    if (!isTrustedBridgeOrigin(origin)) {
+      sendJson(res, 403, { ok: false, error: 'Unauthorized Origin.' }, null);
+      return;
+    }
+
+    if (req.method === 'OPTIONS') {
+      setSecurityHeaders(res, origin);
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
+
+    let pathname = '/';
+    try {
+      pathname = new URL(req.url || '/', `http://127.0.0.1:${activePort}`).pathname;
+    } catch {
+      sendJson(res, 400, { ok: false, error: 'Invalid Request Path.' }, origin);
+      return;
+    }
+
+    try {
+      if (req.method === 'GET' && pathname === '/health') {
+        sendJson(res, 200, {
+          ok: true,
+          service: 'club-commander-print-bridge',
+          version,
+          capabilities: {
+            lanDiscovery: true,
+            rawTcp9100: true,
+            silentOsPrint: true,
+          },
+        }, origin);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/system-printers') {
+        const result = await listSystemPrintersImpl();
+        const printers = Array.isArray(result?.printers)
+          ? lanPrinter.sanitizeSystemPrinterList(result.printers)
+          : [];
+        sendJson(res, 200, {
+          ok: result?.ok !== false,
+          printers,
+          ...(result?.error ? { error: String(result.error) } : {}),
+        }, origin);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/discover') {
+        const body = await readJsonBody(req);
+        const extraSubnets = Array.isArray(body.extraSubnets)
+          ? body.extraSubnets.slice(0, 4).filter((s) => typeof s === 'string')
+          : undefined;
+        const result = await discoverImpl(extraSubnets ? { extraSubnets } : undefined);
+        sendJson(res, 200, result, origin);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/probe') {
+        const body = await readJsonBody(req);
+        const result = await probeImpl({
+          host: body.host,
+          port: body.port,
+        });
+        sendJson(res, 200, result, origin);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/print-raw') {
+        const body = await readJsonBody(req);
+        let bytes = null;
+        if (typeof body.bytesBase64 === 'string' && body.bytesBase64.length > 0) {
+          bytes = Buffer.from(body.bytesBase64, 'base64');
+        } else if (Array.isArray(body.bytes)) {
+          bytes = Buffer.from(body.bytes);
+        }
+        if (!bytes || bytes.length === 0) {
+          sendJson(res, 400, { ok: false, printed: false, error: 'Print Payload Is Empty.' }, origin);
+          return;
+        }
+        if (bytes.length > lanPrinter.MAX_PRINT_PAYLOAD_BYTES) {
+          sendJson(res, 413, { ok: false, printed: false, error: 'Print Payload Exceeds 2 MB Limit.' }, origin);
+          return;
+        }
+        const result = await printRawImpl({
+          host: body.host,
+          port: body.port,
+          bytes,
+        });
+        sendJson(res, 200, result, origin);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/print-silent') {
+        const body = await readJsonBody(req);
+        const checked = lanPrinter.validateSilentPrintPayload(body);
+        if (!checked.ok) {
+          sendJson(res, 400, { ok: false, printed: false, error: checked.error }, origin);
+          return;
+        }
+        const result = await printSilentImpl(checked.html, checked.deviceName);
+        sendJson(res, 200, result, origin);
+        return;
+      }
+
+      sendJson(res, 404, { ok: false, error: 'Not Found.' }, origin);
+    } catch (err) {
+      const code = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+      sendJson(res, code, {
+        ok: false,
+        error: (err && err.message) || 'Local Print Bridge Error.',
+      }, origin);
+    }
+  });
+
+  server.requestTimeout = REQUEST_TIMEOUT_MS;
+  server.headersTimeout = 10000;
+
+  return {
+    server,
+    start(port = boundPort) {
+      return new Promise((resolve) => {
+        const onError = (err) => {
+          server.removeListener('listening', onListening);
+          resolve({ ok: false, error: err && err.code ? err.code : (err && err.message) || 'LISTEN_FAILED' });
+        };
+        const onListening = () => {
+          server.removeListener('error', onError);
+          const addr = server.address();
+          boundPort = addr && typeof addr === 'object' ? addr.port : port;
+          resolve({ ok: true, host: LOCAL_BRIDGE_HOST, port: boundPort });
+        };
+        server.once('error', onError);
+        server.once('listening', onListening);
+        server.listen(port, LOCAL_BRIDGE_HOST);
+      });
+    },
+    close() {
+      return new Promise((resolve) => {
+        if (!server.listening) return resolve();
+        server.close(() => resolve());
+      });
+    },
+  };
+}
+
+module.exports = {
+  LOCAL_BRIDGE_HOST,
+  LOCAL_BRIDGE_PORT,
+  MAX_JSON_BODY_BYTES,
+  isTrustedBridgeOrigin,
+  isValidLoopbackHostHeader,
+  createLocalPrintBridge,
+};
