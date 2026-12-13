@@ -185,10 +185,16 @@ function loginItemStatePath() {
   return path.join(app.getPath('userData'), 'login-item-state.json');
 }
 
+function getCurrentLoginItemSettings() {
+  return app.getLoginItemSettings(
+    process.platform === 'win32' ? { args: [policy.LAUNCH_HIDDEN_ARG] } : undefined
+  );
+}
+
 function isAutoStartEnabled() {
   if (!canManageLoginItem()) return false;
   try {
-    return Boolean(app.getLoginItemSettings().openAtLogin);
+    return Boolean(getCurrentLoginItemSettings().openAtLogin);
   } catch {
     return false;
   }
@@ -197,21 +203,32 @@ function isAutoStartEnabled() {
 function isLaunchedHiddenAtLogin() {
   if (!canManageLoginItem()) return false;
   try {
-    return Boolean(app.getLoginItemSettings().wasOpenedAsHidden);
+    const loginSettings = getCurrentLoginItemSettings();
+    return policy.shouldStartHiddenAtLogin({
+      platform: process.platform,
+      loginItemSettings: loginSettings,
+      argv: process.argv,
+    });
   } catch {
-    return false;
+    return policy.shouldStartHiddenAtLogin({
+      platform: process.platform,
+      loginItemSettings: null,
+      argv: process.argv,
+    });
   }
 }
 
 function setAutoStartEnabled(enabled) {
   if (!canManageLoginItem()) return;
   try {
-    app.setLoginItemSettings(policy.buildLoginItemSettings(enabled));
+    app.setLoginItemSettings(policy.buildLoginItemSettings(enabled, process.platform));
     fs.writeFileSync(
       loginItemStatePath(),
       JSON.stringify({ initialized: true, openAtLogin: Boolean(enabled) }),
       'utf8'
     );
+    if (Menu.getApplicationMenu()) createMenu();
+    updateTrayMenu();
   } catch (err) {
     console.warn('Could not update login item settings:', err && err.message);
   }
@@ -337,6 +354,7 @@ function createMenu() {
 
 function updateTrayMenu() {
   if (!tray) return;
+  const showLoginToggle = canManageLoginItem();
   tray.setContextMenu(
     Menu.buildFromTemplate([
       {
@@ -359,6 +377,19 @@ function updateTrayMenu() {
         label: localBridgeStatusLabel,
         enabled: false,
       },
+      ...(showLoginToggle
+        ? [
+            { type: 'separator' },
+            {
+              label: 'Launch At Login',
+              type: 'checkbox',
+              checked: isAutoStartEnabled(),
+              click: (item) => {
+                setAutoStartEnabled(Boolean(item.checked));
+              },
+            },
+          ]
+        : []),
       { type: 'separator' },
       {
         label: 'Quit Club Commander',
@@ -497,6 +528,8 @@ function printReceiptHtmlSilently(html, deviceName, options) {
 
       printWin = new BrowserWindow({
         show: false,
+        frame: false,
+        useContentSize: true,
         width: winWidth,
         height: winHeight,
         skipTaskbar: true,
@@ -505,6 +538,16 @@ function printReceiptHtmlSilently(html, deviceName, options) {
       });
 
       const contents = printWin.webContents;
+      contents.once('render-process-gone', (_event, details) => {
+        finish({
+          ok: false,
+          printed: false,
+          error: `Silent Print Renderer Crashed: ${(details && details.reason) || 'Unknown'}`,
+        });
+      });
+      printWin.once('closed', () => {
+        finish({ ok: false, printed: false, error: 'Silent Print Window Closed Unexpectedly.' });
+      });
       contents.once('did-fail-load', (_event, _code, desc) => {
         finish({ ok: false, printed: false, error: `Silent Print Load Failed: ${desc || 'Error'}` });
       });
@@ -523,7 +566,7 @@ function printReceiptHtmlSilently(html, deviceName, options) {
         });
       });
 
-      const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+      const dataUrl = `data:text/html;base64,${Buffer.from(html, 'utf8').toString('base64')}`;
       contents.loadURL(dataUrl).catch((err) => {
         finish({ ok: false, printed: false, error: (err && err.message) || 'Silent Print Load Error' });
       });
@@ -589,6 +632,7 @@ function installLanPrinterIpc() {
     return printReceiptHtmlSilently(checked.html, checked.deviceName, {
       pageSizeMicrons: checked.pageSizeMicrons,
       copies: checked.copies,
+      ...(typeof checked.landscape === 'boolean' ? { landscape: checked.landscape } : {}),
     });
   });
 
@@ -614,6 +658,7 @@ function installLanPrinterIpc() {
       memberNumber: safeParams.memberNumber,
       qrCode: safeParams.qrCode,
       theme: safeParams.theme,
+      density: safeParams.density,
     });
   });
 

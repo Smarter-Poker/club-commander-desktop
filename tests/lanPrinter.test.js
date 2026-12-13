@@ -372,6 +372,38 @@ test('buildSilentPrintOptions passes zero margins, copies, explicit pageSize whe
     pageSize: { width: 86000, height: 54000 },
   });
   assert.equal('deviceName' in cr80NoDevice, false);
+
+  const landscapeOpts = lanPrinter.buildSilentPrintOptions('Brother_QL_820NWB', {
+    pageSizeMicrons: { width: 62000, height: 48000 },
+    copies: 1,
+    landscape: true,
+  });
+  assert.deepEqual(landscapeOpts, {
+    silent: true,
+    printBackground: true,
+    margins: { marginType: 'none' },
+    copies: 1,
+    deviceName: 'Brother_QL_820NWB',
+    landscape: true,
+    pageSize: { width: 62000, height: 48000 },
+  });
+
+  const portraitOpts = lanPrinter.buildSilentPrintOptions('Brother_QL_820NWB', { landscape: false });
+  assert.equal(portraitOpts.landscape, false);
+  assert.equal(portraitOpts.printBackground, true);
+  assert.deepEqual(portraitOpts.margins, { marginType: 'none' });
+
+  // Non-boolean landscape values are ignored cleanly
+  const ignoredLandscape = lanPrinter.buildSilentPrintOptions('Star_TSP143III', { landscape: 'yes' });
+  assert.equal('landscape' in ignoredLandscape, false);
+
+  const validatedLandscape = lanPrinter.validateSilentPrintPayload({
+    html: '<p>Badge</p>',
+    deviceName: 'Brother_QL_820NWB',
+    landscape: true,
+  });
+  assert.equal(validatedLandscape.ok, true);
+  assert.equal(validatedLandscape.landscape, true);
 });
 
 test('Serialized per-printer FIFO queue runs 3 simultaneous sendRawToLanPrinter calls strictly sequentially (max in-flight = 1, FIFO order)', async () => {
@@ -436,6 +468,38 @@ test('enqueuePrinterTask isolates errors so a failed task never stalls subsequen
   await assert.rejects(p1, /simulated failure/);
   assert.equal(await p2, 'ok');
   assert.deepEqual(order, ['first', 'second']);
+});
+
+test('enqueuePrinterTask enforces per-printer queue depth cap (max 8) and recovers once pending tasks finish', async () => {
+  assert.equal(lanPrinter.MAX_PRINTER_QUEUE_DEPTH, 8);
+  const key = 'test-queue-cap:9100';
+  let releaseFirst;
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+
+  const tasks = [];
+  for (let i = 0; i < 8; i += 1) {
+    tasks.push(lanPrinter.enqueuePrinterTask(key, async () => {
+      if (i === 0) await firstGate;
+      return { ok: true, idx: i };
+    }));
+  }
+
+  // 9th concurrent task on same printer key must fail fast immediately
+  const overflow = await lanPrinter.enqueuePrinterTask(key, async () => ({ ok: true, idx: 8 }));
+  assert.deepEqual(overflow, { ok: false, error: 'Printer Queue Full — Please Retry Shortly.' });
+
+  // A different printer key is unaffected
+  const otherPrinter = await lanPrinter.enqueuePrinterTask('other-printer:9100', async () => ({ ok: true }));
+  assert.deepEqual(otherPrinter, { ok: true });
+
+  releaseFirst();
+  const settled = await Promise.all(tasks);
+  assert.equal(settled.length, 8);
+  assert.equal(settled.every((r, idx) => r.ok && r.idx === idx), true);
+
+  // Queue accepts new work again after draining
+  const afterDrain = await lanPrinter.enqueuePrinterTask(key, async () => ({ ok: true, drained: true }));
+  assert.deepEqual(afterDrain, { ok: true, drained: true });
 });
 
 test('parseStarAsbStatus accurately decodes online, paperOut, paperLow, coverOpen, cutterError, offline, drawerOpen, and invalid frames', () => {

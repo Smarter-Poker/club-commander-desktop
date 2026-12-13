@@ -51,18 +51,34 @@ const DEFAULT_STATUS_READ_TIMEOUT_MS = 700;
 const DEFAULT_BANNER_TIMEOUT_MS = 600;
 const DEFAULT_PRINT_TIMEOUT_MS = 8000;
 const MAX_SUBNETS_TO_SCAN = 4;
+const MAX_PRINTER_QUEUE_DEPTH = 8;
 
-// Per-printer FIFO task queues keyed by `host:port`. Prevents simultaneous
-// print jobs, cash-drawer kicks, and status checks from colliding on
-// single-session (`9100 Multi Session: DISABLE`) Star TSP100IIIW printers.
+// Per-printer FIFO task queues keyed by `host:port` (or `silent:<device>`).
+// Prevents simultaneous print jobs, cash-drawer kicks, and status checks from
+// colliding on single-session (`9100 Multi Session: DISABLE`) Star TSP100IIIW
+// printers, while bounding pending tasks per printer so hung hardware cannot
+// cause unbounded queue buildup.
 const printerTaskQueues = new Map();
+const printerTaskCounts = new Map();
 
 /**
- * Serialize async operations per `host:port` key in strict FIFO order.
- * Settled entries are removed automatically to prevent unbounded map growth.
+ * Serialize async operations per printer key in strict FIFO order with a hard
+ * per-printer pending depth cap (default 8). Settled entries are removed
+ * automatically to prevent unbounded map growth.
  */
-function enqueuePrinterTask(key, taskFn) {
+function enqueuePrinterTask(key, taskFn, options) {
   const queueKey = String(key || '');
+  const maxDepth = (options && Number.isInteger(options.maxDepth) && options.maxDepth > 0)
+    ? options.maxDepth
+    : MAX_PRINTER_QUEUE_DEPTH;
+  const currentDepth = printerTaskCounts.get(queueKey) || 0;
+  if (currentDepth >= maxDepth) {
+    return Promise.resolve({
+      ok: false,
+      error: 'Printer Queue Full — Please Retry Shortly.',
+    });
+  }
+  printerTaskCounts.set(queueKey, currentDepth + 1);
   const prev = printerTaskQueues.get(queueKey) || Promise.resolve();
   const run = prev.then(
     () => taskFn(),
@@ -74,6 +90,12 @@ function enqueuePrinterTask(key, taskFn) {
   );
   printerTaskQueues.set(queueKey, tail);
   tail.finally(() => {
+    const remaining = (printerTaskCounts.get(queueKey) || 1) - 1;
+    if (remaining <= 0) {
+      printerTaskCounts.delete(queueKey);
+    } else {
+      printerTaskCounts.set(queueKey, remaining);
+    }
     if (printerTaskQueues.get(queueKey) === tail) {
       printerTaskQueues.delete(queueKey);
     }
@@ -781,13 +803,15 @@ function validateSilentPrintPayload(params) {
     deviceName,
     pageSizeMicrons: pageSizeCheck.value,
     copies,
+    ...(typeof params.landscape === 'boolean' ? { landscape: params.landscape } : {}),
   };
 }
 
 /**
  * Build the exact Electron webContents.print(...) options for silent printing.
  * Always passes silent, printBackground, zero margins, and clamped copies;
- * passes explicit micron pageSize when supplied or preferCSSPageSize otherwise.
+ * passes optional landscape boolean when specified, and explicit micron pageSize
+ * when supplied or preferCSSPageSize otherwise.
  */
 function buildSilentPrintOptions(deviceName, options) {
   const safeOptions = options && typeof options === 'object' ? options : {};
@@ -801,6 +825,7 @@ function buildSilentPrintOptions(deviceName, options) {
     margins: { marginType: 'none' },
     copies,
     ...(deviceName ? { deviceName } : {}),
+    ...(typeof safeOptions.landscape === 'boolean' ? { landscape: safeOptions.landscape } : {}),
   };
 
   if (pageSizeMicrons) {
@@ -1428,6 +1453,7 @@ module.exports = {
   MAX_PAGE_SIZE_MICRONS,
   MIN_SILENT_COPIES,
   MAX_SILENT_COPIES,
+  MAX_PRINTER_QUEUE_DEPTH,
   enqueuePrinterTask,
   parseStrictIpv4,
   isPrivateLanIpv4,

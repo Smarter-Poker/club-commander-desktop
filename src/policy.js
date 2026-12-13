@@ -217,12 +217,42 @@ function shouldConfigureLoginItem(context) {
   return true;
 }
 
-function buildLoginItemSettings(enabled) {
+const LAUNCH_HIDDEN_ARG = '--launch-hidden';
+
+function buildLoginItemSettings(enabled, platform) {
   const on = Boolean(enabled);
-  return {
+  const settings = {
     openAtLogin: on,
     openAsHidden: on,
   };
+  if (platform === 'win32') {
+    settings.args = on ? [LAUNCH_HIDDEN_ARG] : [];
+  }
+  return settings;
+}
+
+/**
+ * Decide whether the desktop app should start hidden to tray/menu bar because
+ * it was auto-launched at OS login.
+ *  - Windows: relies on `--launch-hidden` passed via `buildLoginItemSettings(..., 'win32')`
+ *    (or `wasOpenedAsHidden` if provided).
+ *  - macOS 13+ / Electron 45: SMAppService often leaves `wasOpenedAsHidden` false,
+ *    so check `wasOpenedAsHidden || wasOpenedAtLogin || argv.includes('--launch-hidden')`.
+ *  - Linux / other platforms: always returns `false`.
+ */
+function shouldStartHiddenAtLogin(context) {
+  if (!context || typeof context !== 'object') return false;
+  const platform = context.platform;
+  if (platform !== 'darwin' && platform !== 'win32') return false;
+  const argv = Array.isArray(context.argv) ? context.argv : [];
+  if (argv.includes(LAUNCH_HIDDEN_ARG)) return true;
+  const settings = context.loginItemSettings && typeof context.loginItemSettings === 'object'
+    ? context.loginItemSettings
+    : {};
+  if (platform === 'darwin') {
+    return Boolean(settings.wasOpenedAsHidden || settings.wasOpenedAtLogin);
+  }
+  return Boolean(settings.wasOpenedAsHidden);
 }
 
 module.exports = {
@@ -234,6 +264,7 @@ module.exports = {
   APP_HOSTS,
   AUTH_HOSTS,
   GRANTED_PERMISSIONS,
+  LAUNCH_HIDDEN_ARG,
   isAppUrl,
   isAuthUrl,
   classifyUrl,
@@ -245,4 +276,5 @@ module.exports = {
   retryTarget,
   shouldConfigureLoginItem,
   buildLoginItemSettings,
+  shouldStartHiddenAtLogin,
 };
