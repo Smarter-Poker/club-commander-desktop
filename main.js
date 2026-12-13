@@ -18,6 +18,7 @@ if (!app.requestSingleInstanceLock()) {
 let mainWindow = null;
 let tray = null;
 let localBridge = null;
+let localBridgeStatusLabel = 'Print Bridge Starting (127.0.0.1:18100)';
 let isQuitting = false;
 let manualUpdateCheck = false;
 // Set while a local page (splash, offline, crashed) is showing, so the next
@@ -147,9 +148,13 @@ function openExternal(url) {
   if (policy.classifyUrl(url) === 'external') shell.openExternal(url).catch(() => {});
 }
 
+function dialogParent() {
+  return mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+}
+
 function checkForUpdatesManually() {
   if (!app.isPackaged) {
-    dialog.showMessageBox(mainWindow, {
+    dialog.showMessageBox(dialogParent(), {
       type: 'info',
       title: 'Check For Updates',
       message: 'Updates Are Checked In Installed Builds Only',
@@ -159,7 +164,7 @@ function checkForUpdatesManually() {
   manualUpdateCheck = true;
   autoUpdater.checkForUpdates().catch((err) => {
     manualUpdateCheck = false;
-    dialog.showMessageBox(mainWindow, {
+    dialog.showMessageBox(dialogParent(), {
       type: 'warning',
       title: 'Check For Updates',
       message: 'The Update Check Could Not Be Completed',
@@ -315,7 +320,7 @@ function createMenu() {
             {
               label: 'About Club Commander',
               click: () => {
-                dialog.showMessageBox(mainWindow, {
+                dialog.showMessageBox(dialogParent(), {
                   type: 'info',
                   title: 'About Club Commander',
                   message: 'Club Commander',
@@ -330,6 +335,42 @@ function createMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
+function updateTrayMenu() {
+  if (!tray) return;
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      {
+        label: 'Open Club Commander',
+        click: () => {
+          if (mainWindow) {
+            if (mainWindow.isMinimized()) mainWindow.restore();
+            mainWindow.show();
+            mainWindow.focus();
+          } else {
+            createWindow();
+          }
+        },
+      },
+      {
+        label: 'Open Print Station',
+        click: () => openInApp(policy.COMMANDER_PRINT_STATION_URL),
+      },
+      {
+        label: localBridgeStatusLabel,
+        enabled: false,
+      },
+      { type: 'separator' },
+      {
+        label: 'Quit Club Commander',
+        click: () => {
+          isQuitting = true;
+          app.quit();
+        },
+      },
+    ])
+  );
+}
+
 function createTray() {
   try {
     const iconSize = process.platform === 'darwin' ? 18 : 16;
@@ -341,38 +382,7 @@ function createTray() {
     }
     tray = new Tray(trayIcon);
     tray.setToolTip('Club Commander');
-    tray.setContextMenu(
-      Menu.buildFromTemplate([
-        {
-          label: 'Open Club Commander',
-          click: () => {
-            if (mainWindow) {
-              if (mainWindow.isMinimized()) mainWindow.restore();
-              mainWindow.show();
-              mainWindow.focus();
-            } else {
-              createWindow();
-            }
-          },
-        },
-        {
-          label: 'Open Print Station',
-          click: () => openInApp(policy.COMMANDER_PRINT_STATION_URL),
-        },
-        {
-          label: 'Print Bridge Active (127.0.0.1:18100)',
-          enabled: false,
-        },
-        { type: 'separator' },
-        {
-          label: 'Quit Club Commander',
-          click: () => {
-            isQuitting = true;
-            app.quit();
-          },
-        },
-      ])
-    );
+    updateTrayMenu();
     if (process.platform !== 'darwin') {
       tray.on('click', () => {
         if (!mainWindow) return createWindow();
@@ -457,7 +467,8 @@ function assertTrustedIpcSender(event) {
 }
 
 function printReceiptHtmlSilently(html, deviceName, options) {
-  return new Promise((resolve) => {
+  const queueKey = `silent:${String(deviceName || 'default').trim().toLowerCase()}`;
+  return lanPrinter.enqueuePrinterTask(queueKey, () => new Promise((resolve) => {
     let settled = false;
     let printWin = null;
     const finish = (result) => {
@@ -519,7 +530,7 @@ function printReceiptHtmlSilently(html, deviceName, options) {
     } catch (err) {
       finish({ ok: false, printed: false, error: (err && err.message) || 'Silent Print Error' });
     }
-  });
+  }));
 }
 
 function installLanPrinterIpc() {
@@ -589,6 +600,8 @@ function installLanPrinterIpc() {
       port: safeParams.port,
       copies: safeParams.copies,
       marginDots: safeParams.marginDots,
+      mediaWidthMm: safeParams.mediaWidthMm,
+      mediaType: safeParams.mediaType,
       mirrorX: safeParams.mirrorX,
       widthDots: safeParams.widthDots,
       heightDots: safeParams.heightDots,
@@ -646,9 +659,13 @@ function installLocalPrintBridge() {
     printSilent: (html, deviceName, options) => printReceiptHtmlSilently(html, deviceName, options),
   });
   localBridge.start().then((res) => {
-    if (!res.ok) {
-      console.warn('Local print bridge did not start:', res.error);
+    if (res && res.ok) {
+      localBridgeStatusLabel = `Print Bridge Active (${res.host}:${res.port})`;
+    } else {
+      localBridgeStatusLabel = `Print Bridge Unavailable (${(res && res.error) || 'Port Conflict'})`;
+      console.warn('Local print bridge did not start:', res && res.error);
     }
+    updateTrayMenu();
   });
 }
 
@@ -660,7 +677,7 @@ autoUpdater.autoInstallOnAppQuit = true;
 autoUpdater.on('update-not-available', () => {
   if (!manualUpdateCheck) return;
   manualUpdateCheck = false;
-  dialog.showMessageBox(mainWindow, {
+  dialog.showMessageBox(dialogParent(), {
     type: 'info',
     title: 'Check For Updates',
     message: 'Club Commander Is Up To Date',
@@ -671,7 +688,7 @@ autoUpdater.on('update-not-available', () => {
 autoUpdater.on('update-available', (info) => {
   if (!manualUpdateCheck) return;
   manualUpdateCheck = false;
-  dialog.showMessageBox(mainWindow, {
+  dialog.showMessageBox(dialogParent(), {
     type: 'info',
     title: 'Update Available',
     message: `Version ${info.version} Is Downloading`,
@@ -685,7 +702,7 @@ autoUpdater.on('error', (err) => {
 
 autoUpdater.on('update-downloaded', (info) => {
   dialog
-    .showMessageBox(mainWindow, {
+    .showMessageBox(dialogParent(), {
       type: 'info',
       title: 'Update Ready',
       message: `Version ${info.version} Is Ready`,

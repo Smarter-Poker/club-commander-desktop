@@ -54,6 +54,8 @@ const lanPrinter = Object.freeze({
           port: params.port,
           copies: params.copies,
           marginDots: params.marginDots,
+          mediaWidthMm: params.mediaWidthMm,
+          mediaType: params.mediaType,
           mirrorX: params.mirrorX,
           widthDots: params.widthDots,
           heightDots: params.heightDots,

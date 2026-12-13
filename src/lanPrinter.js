@@ -437,7 +437,9 @@ function probeHttpBanner(host, options, _hopsRemaining) {
 
 /**
  * Probe a single router/LAN printer IP on port 9100 (or 9100..9109) and inspect
- * its optional HTTP status banner to recognize Star TSP100III models.
+ * its optional HTTP status banner (plus local ARP Star MAC OUI and Star ASB
+ * fallback when port 80 is silent/disabled) so Star TSP100III models entered
+ * manually by IP are never misclassified as raw ESC/POS printers.
  */
 async function probeLanPrinter(params, options) {
   const host = validateHost(params && params.host, options);
@@ -469,8 +471,26 @@ async function probeLanPrinter(params, options) {
     };
   }
 
-  const banner = await probeHttpBanner(host, options);
-  const printer = identifyLanPrinterBanner(banner, host, port);
+  let banner = await probeHttpBanner(host, options);
+  let printer = identifyLanPrinterBanner(banner, host, port);
+
+  // If HTTP port 80 returned nothing useful (generic LAN fallback), check the
+  // OS ARP table for a Star Micronics MAC OUI (00:11:62 / 00:1D:12) before
+  // defaulting to ESC/POS, so manual IP entry still selects Star Graphic Mode.
+  if (
+    printer.manufacturer === 'LAN' &&
+    !(options && options._skipArpForTest)
+  ) {
+    const arpEntries = await discoverStarHostsFromArp(options).catch(() => []);
+    const arpMatch = Array.isArray(arpEntries)
+      ? arpEntries.find((entry) => entry && entry.host === host)
+      : null;
+    if (arpMatch) {
+      banner = [banner, `Star Micronics MAC ${arpMatch.mac || ''}`].filter(Boolean).join('\n');
+      printer = identifyLanPrinterBanner(banner, host, port);
+    }
+  }
+
   return { ok: true, reachable: true, printer };
 }
 
@@ -827,11 +847,23 @@ function parseStarAsbStatus(rawBuf) {
     return emptyResult;
   }
 
-  // Locate Star ASB frame header (bit 0 = 1 fixed, bit 7 = 0 fixed; e.g. 0x23 for 9-byte TSP100III ASB, 0x0f for 7-byte).
+  // Locate Star ASB frame header using strict Star ASB framing invariants:
+  //  - Byte 1 (header): bit 7 = 0, bit 4 = 0, bit 0 = 1 (e.g. 0x23 for 9/11-byte TSP100III ASB, 0x0f for 7-byte)
+  //  - Byte 2 (header2): bits 6..4 = 0, bit 0 = 0 (e.g. 0x86 on TSP100IIIW/LAN, 0x06/0x00 on legacy Star Line)
+  //  - Bytes 3..6 (status bytes 1..4): bit 7 = 0 and bit 0 = 0 on every Star ASB data byte
+  // Rejects plain ASCII responses (e.g. "OK\r\n" or "HTTP/1.1") from non-Star printers.
   let offset = -1;
   for (let i = 0; i <= buf.length - 6; i += 1) {
-    const header = buf[i];
-    if ((header & 0x01) === 0x01 && (header & 0x80) === 0x00) {
+    const b0 = buf[i];
+    const b1 = buf[i + 1];
+    if (
+      (b0 & 0x91) === 0x01 &&
+      (b1 & 0x71) === 0x00 &&
+      (buf[i + 2] & 0x81) === 0x00 &&
+      (buf[i + 3] & 0x81) === 0x00 &&
+      (buf[i + 4] & 0x81) === 0x00 &&
+      (buf[i + 5] & 0x81) === 0x00
+    ) {
       offset = i;
       break;
     }
