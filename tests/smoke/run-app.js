@@ -38,7 +38,9 @@ app.whenReady().then(() => {
           window.clubCommanderLanPrinter &&
           typeof window.clubCommanderLanPrinter.discover === 'function' &&
           typeof window.clubCommanderLanPrinter.probe === 'function' &&
-          typeof window.clubCommanderLanPrinter.printRaw === 'function'
+          typeof window.clubCommanderLanPrinter.printRaw === 'function' &&
+          typeof window.clubCommanderLanPrinter.listSystemPrinters === 'function' &&
+          typeof window.clubCommanderLanPrinter.printSilent === 'function'
         ),
         hasRequire: typeof require !== 'undefined',
         hasNodeProcess: !!(window.process && window.process.versions && window.process.versions.node),
@@ -48,7 +50,7 @@ app.whenReady().then(() => {
       // A web page may define its own process.env shim (Next.js does); a real
       // Node process has versions.node.
       if (report.page.hasRequire || report.page.hasNodeProcess || report.page.hasElectronGlobals) fail('Node globals visible to the page');
-      if (!report.page.desktop || report.page.desktop.lanPrinterSupported !== true || !report.page.hasLanPrinterBridge) {
+      if (!report.page.desktop || report.page.desktop.lanPrinterSupported !== true || report.page.desktop.silentPrintSupported !== true || !report.page.hasLanPrinterBridge) {
         fail('LAN printer bridge missing from preload');
       }
       if (/Electron\//.test(report.page.ua)) fail('user agent still names Electron');

@@ -20,12 +20,18 @@ const desktop = Object.freeze({
   platform: String(process.platform),
   appVersion: appVersion(),
   lanPrinterSupported: true,
+  silentPrintSupported: true,
 });
 
 const lanPrinter = Object.freeze({
-  discover: () => ipcRenderer.invoke('commander:lan-printer:discover'),
+  discover: (options) => ipcRenderer.invoke(
+    'commander:lan-printer:discover',
+    options && Array.isArray(options.extraSubnets) ? { extraSubnets: options.extraSubnets } : undefined
+  ),
   probe: (host, port) => ipcRenderer.invoke('commander:lan-printer:probe', { host, port }),
   printRaw: (host, port, bytes) => ipcRenderer.invoke('commander:lan-printer:print-raw', { host, port, bytes }),
+  listSystemPrinters: () => ipcRenderer.invoke('commander:lan-printer:list-system'),
+  printSilent: (html, deviceName) => ipcRenderer.invoke('commander:lan-printer:print-silent', { html, deviceName }),
 });
 
 contextBridge.exposeInMainWorld('clubCommanderDesktop', desktop);

@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const net = require('node:net');
 const http = require('node:http');
+const dgram = require('node:dgram');
 const lanPrinter = require('../src/lanPrinter');
 
 function listenServer(server, host = '127.0.0.1') {
@@ -113,6 +114,12 @@ test('identifyLanPrinterBanner recognizes Star TSP100III LAN/Wi-Fi models, ESC/P
   const brother = lanPrinter.identifyLanPrinterBanner('<title>Brother QL-820NWB</title>', '192.168.1.71', 9100);
   assert.equal(brother.isThermalReceiptPrinter, false);
 
+  // Brother QL-820NWB returns debut/1.30 + /general/status.html + Direct IP access is not allowed (without saying "Brother")
+  const brotherDebut = lanPrinter.identifyLanPrinterBanner('debut/1.30  /general/status.html\nDirect IP access is not allowed', '192.168.0.210', 9100);
+  assert.equal(brotherDebut.manufacturer, 'Brother');
+  assert.equal(brotherDebut.isStarTsp100, false);
+  assert.equal(brotherDebut.isThermalReceiptPrinter, false);
+
   const unknown = lanPrinter.identifyLanPrinterBanner('', '192.168.1.80', 9100);
   assert.equal(unknown.name, 'LAN Thermal Printer (192.168.1.80)');
   assert.equal(unknown.protocol, 'escpos');
@@ -174,6 +181,7 @@ test('End-to-end TCP + HTTP round-trip: probes Star TSP143IIILAN (following same
     const discoverResult = await lanPrinter.discoverLanPrinters({
       ...testOpts,
       _explicitHostsForTest: ['127.0.0.1'],
+      _skipUdpForTest: true,
     });
     assert.equal(discoverResult.ok, true);
     assert.equal(discoverResult.printers.length, 1);
@@ -219,4 +227,69 @@ test('localLanSubnets extracts private /24 subnets and ignores loopback, link-lo
     { prefix: '192.168.1', selfAddress: '192.168.1.24' },
     { prefix: '10.20.30', selfAddress: '10.20.30.40' },
   ]);
+});
+
+test('normalizePrivateSubnetPrefix accepts RFC1918 /24 prefixes and rejects public/loopback/link-local inputs', () => {
+  assert.equal(lanPrinter.normalizePrivateSubnetPrefix('10.1.10'), '10.1.10');
+  assert.equal(lanPrinter.normalizePrivateSubnetPrefix('10.1.10.0/24'), '10.1.10');
+  assert.equal(lanPrinter.normalizePrivateSubnetPrefix('192.168.0.50'), '192.168.0');
+  assert.equal(lanPrinter.normalizePrivateSubnetPrefix('172.16.4'), '172.16.4');
+  for (const bad of ['', '127.0.0', '169.254.169', '8.8.8', '172.32.0', 'evil.local', '192.168.01']) {
+    assert.equal(lanPrinter.normalizePrivateSubnetPrefix(bad), null, `should reject ${bad}`);
+  }
+});
+
+test('discoverStarUdpPrinters parses Star STR_BCAST replies on UDP discovery socket', async () => {
+  const udpServer = dgram.createSocket('udp4');
+  const udpPort = await new Promise((resolve, reject) => {
+    udpServer.once('error', reject);
+    udpServer.bind(0, '127.0.0.1', () => {
+      udpServer.removeListener('error', reject);
+      resolve(udpServer.address().port);
+    });
+  });
+
+  udpServer.on('message', (msg, rinfo) => {
+    if (msg.toString('ascii', 0, 9) === 'STR_BCAST') {
+      const reply = Buffer.from('STR_BCAST\x00TSP143IIILAN\x00Star Micronics\x00');
+      udpServer.send(reply, rinfo.port, rinfo.address);
+    }
+  });
+
+  try {
+    const found = await lanPrinter.discoverStarUdpPrinters(['127.0.0.1'], {
+      _allowLoopbackForTest: true,
+      _udpPortForTest: udpPort,
+      udpTimeoutMs: 250,
+    });
+    assert.equal(found.has('127.0.0.1'), true);
+    assert.match(found.get('127.0.0.1'), /TSP143IIILAN/);
+  } finally {
+    await new Promise((resolve) => udpServer.close(() => resolve()));
+  }
+});
+
+test('sanitizeSystemPrinterList sorts Star TSP100III first and excludes office/label printers from thermal auto-pick', () => {
+  const list = lanPrinter.sanitizeSystemPrinterList([
+    { name: 'Brother_QL_820NWB', displayName: 'Brother QL-820NWB', isDefault: true, status: 0 },
+    { name: 'Canon_TS7700_series', displayName: 'Canon TS7700 series', isDefault: false, status: 0 },
+    { name: 'Star_TSP143III', displayName: 'Star TSP100III (TSP143IIILAN)', isDefault: false, status: 0 },
+    { name: 'Epson_TM_T88V', displayName: 'Epson TM-T88V', isDefault: false, status: 0 },
+  ]);
+  assert.equal(list.length, 4);
+  assert.equal(list[0].name, 'Star_TSP143III');
+  assert.equal(list[0].isStarTsp100, true);
+  assert.equal(list[0].isThermalReceiptPrinter, true);
+  assert.equal(list[1].name, 'Epson_TM_T88V');
+  assert.equal(list[1].isThermalReceiptPrinter, true);
+  assert.equal(list[2].name, 'Brother_QL_820NWB');
+  assert.equal(list[2].isThermalReceiptPrinter, false);
+});
+
+test('validateSilentPrintPayload enforces non-empty HTML, 512 KiB ceiling, and clean deviceName', () => {
+  assert.equal(lanPrinter.validateSilentPrintPayload({ html: '<html><body>OK</body></html>' }).ok, true);
+  assert.equal(lanPrinter.validateSilentPrintPayload({ html: '<html></html>', deviceName: 'Star TSP100III' }).deviceName, 'Star TSP100III');
+  assert.equal(lanPrinter.validateSilentPrintPayload({ html: '' }).ok, false);
+  assert.equal(lanPrinter.validateSilentPrintPayload({ html: 'x'.repeat(lanPrinter.MAX_SILENT_HTML_BYTES + 1) }).ok, false);
+  assert.equal(lanPrinter.validateSilentPrintPayload({ html: '<p>Hi</p>', deviceName: 'Bad\nName' }).ok, false);
 });

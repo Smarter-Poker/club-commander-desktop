@@ -20,19 +20,23 @@
 
 const net = require('net');
 const http = require('http');
+const dgram = require('dgram');
 const os = require('os');
 
 const DEFAULT_PRINTER_PORT = 9100;
 const MIN_PRINTER_PORT = 9100;
 const MAX_PRINTER_PORT = 9109;
+const STAR_UDP_DISCOVERY_PORT = 22222;
 const MAX_RAW_PAYLOAD_BYTES = 2 * 1024 * 1024; // 2 MiB
+const MAX_SILENT_HTML_BYTES = 512 * 1024; // 512 KiB
 const MAX_BANNER_BYTES = 16 * 1024; // 16 KiB
 const DEFAULT_SCAN_CONCURRENCY = 32;
 const DEFAULT_SCAN_CONNECT_TIMEOUT_MS = 350;
+const DEFAULT_UDP_DISCOVERY_TIMEOUT_MS = 650;
 const DEFAULT_PROBE_TIMEOUT_MS = 1500;
 const DEFAULT_BANNER_TIMEOUT_MS = 600;
 const DEFAULT_PRINT_TIMEOUT_MS = 8000;
-const MAX_SUBNETS_TO_SCAN = 3;
+const MAX_SUBNETS_TO_SCAN = 4;
 
 const STRICT_IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 
@@ -233,15 +237,27 @@ function identifyLanPrinterBanner(bannerText, host, port) {
       isThermalReceiptPrinter: true,
     };
   }
-  if (/HP\s+(?:Color\s+)?LaserJet|OfficeJet|DeskJet|Canon\s+(?:TS|MX|PIXMA|imageCLASS)|Brother\s+(?:QL-|HL-|MFC-|DCP-)/i.test(text)) {
+  if (
+    /HP\s+(?:Color\s+)?LaserJet|OfficeJet|DeskJet|HP-ChaiSOE|Canon\s+(?:TS|MX|PIXMA|imageCLASS)|CANON_HTTP_Server|Canon-HTTP|Brother\s+(?:QL-|HL-|MFC-|DCP-)|\bdebut\/\d|\/general\/status\.html|Lexmark|Xerox|Ricoh|Kyocera/i.test(text)
+  ) {
+    const isBrother = /Brother|\bdebut\/\d|\/general\/status\.html/i.test(text);
+    const isCanon = /Canon/i.test(text);
+    const isHp = /HP\s+(?:Color\s+)?LaserJet|OfficeJet|DeskJet|HP-ChaiSOE/i.test(text);
     const brandMatch = text.match(/HP\s+(?:Color\s+)?LaserJet[^\n<]{0,24}|Brother\s+[A-Z0-9-]+|Canon\s+[A-Z0-9-]+/i);
+    const fallbackName = isBrother
+      ? `Brother Network Printer (${host})`
+      : isCanon
+        ? `Canon Network Printer (${host})`
+        : isHp
+          ? `HP Network Printer (${host})`
+          : `Office Network Printer (${host})`;
     return {
       host,
       port: safePort,
       transport: 'lan',
-      name: brandMatch ? brandMatch[0].trim() : 'Office Network Printer',
-      manufacturer: /Brother/i.test(text) ? 'Brother' : /Canon/i.test(text) ? 'Canon' : 'HP',
-      model: 'Office Printer',
+      name: brandMatch ? brandMatch[0].trim() : fallbackName,
+      manufacturer: isBrother ? 'Brother' : isCanon ? 'Canon' : isHp ? 'HP' : 'Office',
+      model: 'Office / Label Printer',
       protocol: 'escpos',
       isStarTsp100: false,
       isThermalReceiptPrinter: false,
@@ -416,7 +432,163 @@ async function probeLanPrinter(params, options) {
 }
 
 /**
- * Scan active private RFC1918 /24 router subnets on TCP port 9100 and identify
+ * Validate and normalize an optional RFC1918 /24 subnet prefix string such as
+ * "10.1.10", "10.1.10.0/24", or "192.168.1.50" -> "10.1.10" / "192.168.1".
+ * Refuses public, loopback, link-local, and malformed inputs.
+ */
+function normalizePrivateSubnetPrefix(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/\/24$/, '');
+  const threeOctet = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(trimmed);
+  let candidateIp = null;
+  if (threeOctet) {
+    candidateIp = `${threeOctet[1]}.${threeOctet[2]}.${threeOctet[3]}.1`;
+  } else if (parseStrictIpv4(trimmed)) {
+    const parts = trimmed.split('.');
+    candidateIp = `${parts[0]}.${parts[1]}.${parts[2]}.1`;
+  } else {
+    return null;
+  }
+  if (!isPrivateLanIpv4(candidateIp)) return null;
+  const parts = candidateIp.split('.');
+  return `${parts[0]}.${parts[1]}.${parts[2]}`;
+}
+
+/**
+ * Broadcast Star Micronics official UDP discovery packet ("STR_BCAST", 28 bytes)
+ * to port 22222 to rapidly locate Star TSP100III LAN/Wi-Fi printers on the local
+ * broadcast domain even when port-80 HTTP banners are disabled or slow.
+ */
+function discoverStarUdpPrinters(broadcastTargets, options) {
+  const udpPort = (options && Number.isInteger(options._udpPortForTest))
+    ? options._udpPortForTest
+    : STAR_UDP_DISCOVERY_PORT;
+  const timeoutMs = (options && Number.isFinite(options.udpTimeoutMs))
+    ? options.udpTimeoutMs
+    : DEFAULT_UDP_DISCOVERY_TIMEOUT_MS;
+  const targets = Array.isArray(broadcastTargets) && broadcastTargets.length > 0
+    ? [...new Set(broadcastTargets)]
+    : ['255.255.255.255'];
+
+  return new Promise((resolve) => {
+    const foundByIp = new Map();
+    let settled = false;
+    let sock = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (sock) {
+        try { sock.close(); } catch { /* ignore */ }
+      }
+      resolve(foundByIp);
+    };
+
+    try {
+      sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    } catch {
+      finish();
+      return;
+    }
+
+    const timer = setTimeout(finish, timeoutMs);
+
+    sock.on('error', () => {
+      clearTimeout(timer);
+      finish();
+    });
+
+    sock.on('message', (msg, rinfo) => {
+      const senderIp = validateHost(rinfo && rinfo.address, options);
+      if (!senderIp) return;
+      const ascii = Buffer.isBuffer(msg)
+        ? msg.toString('ascii').replace(/[^\x20-\x7e]+/g, ' ').trim()
+        : '';
+      // Any reply on Star's discovery port 22222 containing Star/TSP/STR tokens identifies a Star printer.
+      if (/STR_|STAR|TSP\s*100|TSP\s*143|IFBD/i.test(ascii)) {
+        foundByIp.set(senderIp, ascii);
+      }
+    });
+
+    sock.bind(0, () => {
+      try { sock.setBroadcast(true); } catch { /* ignore */ }
+      const pkt = Buffer.alloc(28, 0);
+      pkt.write('STR_BCAST', 0, 'ascii');
+      for (const target of targets) {
+        try {
+          sock.send(pkt, udpPort, target);
+        } catch { /* ignore per-target send errors */ }
+      }
+    });
+  });
+}
+
+/**
+ * Sanitize and classify OS/CUPS/Windows system printers from Electron
+ * webContents.getPrintersAsync(), sorting Star TSP100III thermal printers first
+ * and flagging office/label printers so auto-selection prefers receipt printers.
+ */
+function sanitizeSystemPrinterList(rawPrinters) {
+  if (!Array.isArray(rawPrinters)) return [];
+  const list = rawPrinters
+    .filter((p) => p && typeof p.name === 'string' && p.name.trim())
+    .map((p) => {
+      const name = String(p.name).trim().slice(0, 200);
+      const displayName = String(p.displayName || p.name).trim().slice(0, 200);
+      const description = String(p.description || '').trim().slice(0, 200);
+      const combined = `${name} ${displayName} ${description}`;
+      const isStarTsp100 = /TSP\s*100|TSP\s*143|Star\s*TSP|Star\s*Micronics/i.test(combined);
+      const isKnownOffice = /Brother|Canon|HP\s|LaserJet|OfficeJet|DeskJet|NIIMBOT|AirPrint|PDF|OneNote|Fax|XPS/i.test(combined);
+      const isThermalReceiptPrinter = isStarTsp100 || (
+        !isKnownOffice &&
+        /TM-T|Epson\s*TM|Bixolon|SRP-|Citizen|CT-S|Thermal|Receipt|POS-?80/i.test(combined)
+      );
+      return {
+        name,
+        displayName,
+        isDefault: Boolean(p.isDefault),
+        status: Number.isFinite(Number(p.status)) ? Number(p.status) : 0,
+        isStarTsp100,
+        isThermalReceiptPrinter,
+      };
+    });
+
+  list.sort((a, b) => {
+    if (a.isStarTsp100 !== b.isStarTsp100) return a.isStarTsp100 ? -1 : 1;
+    if (a.isThermalReceiptPrinter !== b.isThermalReceiptPrinter) {
+      return a.isThermalReceiptPrinter ? -1 : 1;
+    }
+    if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
+    return a.displayName.localeCompare(b.displayName);
+  });
+  return list;
+}
+
+/**
+ * Validate a silent HTML receipt print request before handing to main.js.
+ */
+function validateSilentPrintPayload(params) {
+  if (!params || typeof params !== 'object') {
+    return { ok: false, error: 'Invalid Silent Print Request.' };
+  }
+  if (typeof params.html !== 'string' || !params.html.trim()) {
+    return { ok: false, error: 'Receipt HTML Is Required.' };
+  }
+  if (Buffer.byteLength(params.html, 'utf8') > MAX_SILENT_HTML_BYTES) {
+    return { ok: false, error: 'Receipt HTML Exceeds 512 KiB Limit.' };
+  }
+  let deviceName = '';
+  if (params.deviceName !== undefined && params.deviceName !== null && params.deviceName !== '') {
+    if (typeof params.deviceName !== 'string' || params.deviceName.length > 200 || /[\x00-\x1f\x7f]/.test(params.deviceName)) {
+      return { ok: false, error: 'Invalid System Printer Name.' };
+    }
+    deviceName = params.deviceName.trim();
+  }
+  return { ok: true, html: params.html, deviceName };
+}
+
+/**
+ * Scan active private RFC1918 /24 router subnets (plus any optional validated
+ * extra RFC1918 subnets) on TCP port 9100 and Star UDP port 22222, then identify
  * any Star TSP100III or network thermal printers found.
  */
 async function discoverLanPrinters(options) {
@@ -432,15 +604,32 @@ async function discoverLanPrinters(options) {
 
   let targets = [];
   let scannedSubnets = [];
+  const broadcastTargets = [];
   if (options && Array.isArray(options._explicitHostsForTest)) {
     targets = options._explicitHostsForTest
       .map((h) => validateHost(h, options))
       .filter(Boolean);
     scannedSubnets = ['test'];
+    if (options._udpBroadcastTargetsForTest) {
+      broadcastTargets.push(...options._udpBroadcastTargetsForTest);
+    }
   } else {
     const subnets = localLanSubnets(options && options.interfaces);
+    const seenPrefixes = new Set(subnets.map((s) => s.prefix));
+    if (options && Array.isArray(options.extraSubnets)) {
+      for (const raw of options.extraSubnets) {
+        if (subnets.length >= MAX_SUBNETS_TO_SCAN) break;
+        const prefix = normalizePrivateSubnetPrefix(raw);
+        if (prefix && !seenPrefixes.has(prefix)) {
+          seenPrefixes.add(prefix);
+          subnets.push({ prefix, selfAddress: null });
+        }
+      }
+    }
     scannedSubnets = subnets.map((s) => `${s.prefix}.0/24`);
+    broadcastTargets.push('255.255.255.255');
     for (const subnet of subnets) {
+      broadcastTargets.push(`${subnet.prefix}.255`);
       for (let d = 1; d <= 254; d += 1) {
         const ip = `${subnet.prefix}.${d}`;
         if (ip !== subnet.selfAddress) targets.push(ip);
@@ -448,7 +637,7 @@ async function discoverLanPrinters(options) {
     }
   }
 
-  const reachableIps = [];
+  const reachableIpSet = new Set();
   let cursor = 0;
   async function worker() {
     while (cursor < targets.length) {
@@ -457,18 +646,29 @@ async function discoverLanPrinters(options) {
       const ip = targets[idx];
       // eslint-disable-next-line no-await-in-loop
       const open = await testTcpPort(ip, port, connectTimeoutMs);
-      if (open) reachableIps.push(ip);
+      if (open) reachableIpSet.add(ip);
     }
   }
   const workers = [];
   const workerCount = Math.min(concurrency, Math.max(1, targets.length));
   for (let i = 0; i < workerCount; i += 1) workers.push(worker());
-  await Promise.all(workers);
+
+  const runUdp = !(options && options._skipUdpForTest);
+  const [udpStarMap] = await Promise.all([
+    runUdp ? discoverStarUdpPrinters(broadcastTargets, options) : Promise.resolve(new Map()),
+    Promise.all(workers),
+  ]);
+
+  for (const udpIp of udpStarMap.keys()) {
+    reachableIpSet.add(udpIp);
+  }
 
   const printers = await Promise.all(
-    reachableIps.map(async (ip) => {
-      const banner = await probeHttpBanner(ip, options);
-      return identifyLanPrinterBanner(banner, ip, port);
+    [...reachableIpSet].map(async (ip) => {
+      const httpBanner = await probeHttpBanner(ip, options);
+      const udpBanner = udpStarMap.get(ip) || '';
+      const combinedBanner = udpBanner ? `${udpBanner}\n${httpBanner}` : httpBanner;
+      return identifyLanPrinterBanner(combinedBanner, ip, port);
     })
   );
 
@@ -614,13 +814,19 @@ module.exports = {
   DEFAULT_PRINTER_PORT,
   MIN_PRINTER_PORT,
   MAX_PRINTER_PORT,
+  STAR_UDP_DISCOVERY_PORT,
   MAX_RAW_PAYLOAD_BYTES,
+  MAX_SILENT_HTML_BYTES,
   parseStrictIpv4,
   isPrivateLanIpv4,
+  normalizePrivateSubnetPrefix,
   normalizePrinterPort,
   normalizePayloadBytes,
   identifyLanPrinterBanner,
+  sanitizeSystemPrinterList,
+  validateSilentPrintPayload,
   localLanSubnets,
+  discoverStarUdpPrinters,
   probeLanPrinter,
   discoverLanPrinters,
   sendRawToLanPrinter,
