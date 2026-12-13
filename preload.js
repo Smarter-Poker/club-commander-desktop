@@ -52,16 +52,25 @@ const lanPrinter = Object.freeze({
     }
   ),
   listSystemPrinters: () => ipcRenderer.invoke('commander:lan-printer:list-system'),
-  printSilent: (html, deviceName, options) => ipcRenderer.invoke(
-    'commander:lan-printer:print-silent',
-    {
-      html,
-      deviceName,
-      ...(options && typeof options === 'object'
-        ? { pageSizeMicrons: options.pageSizeMicrons, copies: options.copies }
-        : {}),
-    }
-  ),
+  printSilent: (html, deviceNameOrOptions, maybeOptions) => {
+    const isOptionsObj = deviceNameOrOptions !== null && typeof deviceNameOrOptions === 'object';
+    const deviceName = isOptionsObj ? deviceNameOrOptions.deviceName : deviceNameOrOptions;
+    const opts = isOptionsObj ? deviceNameOrOptions : maybeOptions;
+    return ipcRenderer.invoke(
+      'commander:lan-printer:print-silent',
+      {
+        html,
+        deviceName,
+        ...(opts && typeof opts === 'object'
+          ? {
+              pageSizeMicrons: opts.pageSizeMicrons,
+              copies: opts.copies,
+              ...(typeof opts.landscape === 'boolean' ? { landscape: opts.landscape } : {}),
+            }
+          : {}),
+      }
+    );
+  },
   printBrotherQl: (params) => ipcRenderer.invoke(
     'commander:lan-printer:print-brother-ql',
     params && typeof params === 'object'
@@ -84,10 +93,14 @@ const lanPrinter = Object.freeze({
           memberNumber: params.memberNumber,
           qrCode: params.qrCode,
           theme: params.theme,
+          density: params.density,
         }
       : undefined
   ),
-  getBrotherRollStatus: (host) => ipcRenderer.invoke('commander:lan-printer:brother-roll-status', { host }),
+  getBrotherRollStatus: (hostOrParams) => ipcRenderer.invoke(
+    'commander:lan-printer:brother-roll-status',
+    hostOrParams && typeof hostOrParams === 'object' ? { host: hostOrParams.host } : { host: hostOrParams }
+  ),
   status: (host, port) => ipcRenderer.invoke(
     'commander:lan-printer:status',
     host && typeof host === 'object' ? { host: host.host, port: host.port } : { host, port }

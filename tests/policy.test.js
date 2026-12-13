@@ -192,4 +192,73 @@ test('Auto-start login item settings are enabled only for packaged macOS/Windows
 
   assert.deepEqual(policy.buildLoginItemSettings(true), { openAtLogin: true, openAsHidden: true });
   assert.deepEqual(policy.buildLoginItemSettings(false), { openAtLogin: false, openAsHidden: false });
+  assert.deepEqual(policy.buildLoginItemSettings(true, 'darwin'), { openAtLogin: true, openAsHidden: true });
+  assert.deepEqual(policy.buildLoginItemSettings(true, 'win32'), {
+    openAtLogin: true,
+    openAsHidden: true,
+    args: ['--launch-hidden'],
+  });
+  assert.deepEqual(policy.buildLoginItemSettings(false, 'win32'), {
+    openAtLogin: false,
+    openAsHidden: false,
+    args: [],
+  });
+
+  // Hidden login launch detection across Windows, macOS 13+ / Electron 45, and Linux
+  assert.equal(
+    policy.shouldStartHiddenAtLogin({
+      platform: 'win32',
+      loginItemSettings: { wasOpenedAsHidden: false, wasOpenedAtLogin: false },
+      argv: ['Club Commander.exe', '--launch-hidden'],
+    }),
+    true
+  );
+  assert.equal(
+    policy.shouldStartHiddenAtLogin({
+      platform: 'win32',
+      loginItemSettings: { wasOpenedAsHidden: false, wasOpenedAtLogin: false },
+      argv: ['Club Commander.exe'],
+    }),
+    false
+  );
+  assert.equal(
+    policy.shouldStartHiddenAtLogin({
+      platform: 'darwin',
+      loginItemSettings: { wasOpenedAsHidden: false, wasOpenedAtLogin: true },
+      argv: ['Club Commander'],
+    }),
+    true
+  );
+  assert.equal(
+    policy.shouldStartHiddenAtLogin({
+      platform: 'darwin',
+      loginItemSettings: { wasOpenedAsHidden: true, wasOpenedAtLogin: false },
+      argv: ['Club Commander'],
+    }),
+    true
+  );
+  assert.equal(
+    policy.shouldStartHiddenAtLogin({
+      platform: 'darwin',
+      loginItemSettings: { wasOpenedAsHidden: false, wasOpenedAtLogin: false },
+      argv: ['Club Commander', '--launch-hidden'],
+    }),
+    true
+  );
+  assert.equal(
+    policy.shouldStartHiddenAtLogin({
+      platform: 'darwin',
+      loginItemSettings: { wasOpenedAsHidden: false, wasOpenedAtLogin: false },
+      argv: ['Club Commander'],
+    }),
+    false
+  );
+  assert.equal(
+    policy.shouldStartHiddenAtLogin({
+      platform: 'linux',
+      loginItemSettings: { wasOpenedAsHidden: true, wasOpenedAtLogin: true },
+      argv: ['club-commander', '--launch-hidden'],
+    }),
+    false
+  );
 });

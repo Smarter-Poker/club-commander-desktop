@@ -167,10 +167,92 @@ test('Localhost companion print bridge is loopback-only, origin-locked, DNS-rebi
 
 test('Login item auto-start is strictly gated behind policy.shouldConfigureLoginItem so tests and CI never mutate host login items', () => {
   assert.match(mainJs, /policy\.shouldConfigureLoginItem\(/);
-  assert.match(mainJs, /policy\.buildLoginItemSettings\(/);
+  assert.match(mainJs, /policy\.buildLoginItemSettings\(enabled,\s*process\.platform\)/);
+  assert.match(mainJs, /policy\.shouldStartHiddenAtLogin\(/);
   const loginCalls = mainJs.match(/app\.setLoginItemSettings\(/g) || [];
   assert.equal(loginCalls.length, 1, 'single guarded setLoginItemSettings call site');
   assert.match(mainJs, /function setAutoStartEnabled\(enabled\)\s*\{\s*if \(!canManageLoginItem\(\)\) return;/);
+  // Launch At Login checkbox appears in both application menu and system tray context menu
+  const loginLabels = mainJs.match(/label: 'Launch At Login'/g) || [];
+  assert.equal(loginLabels.length, 2, 'Launch At Login checkbox in both app menu and tray menu');
+});
+
+test('Silent print window uses frameless content-sized BrowserWindow, base64 data URL, and crash/close fail-fast guards', () => {
+  assert.match(mainJs, /frame: false,\s*useContentSize: true,/);
+  assert.match(mainJs, /contents\.once\('render-process-gone'/);
+  assert.match(mainJs, /printWin\.once\('closed'/);
+  assert.match(mainJs, /data:text\/html;base64,\$\{Buffer\.from\(html,\s*'utf8'\)\.toString\('base64'\)\}/);
+  assert.doesNotMatch(mainJs, /data:text\/html;charset=utf-8,\$\{encodeURIComponent/);
+});
+
+test('preload normalizes both 2-arg and 3-arg printSilent and both string and object getBrotherRollStatus', () => {
+  const vm = require('node:vm');
+  const invoked = [];
+  const exposed = {};
+  const fakeRequire = (mod) => {
+    assert.equal(mod, 'electron');
+    return {
+      contextBridge: { exposeInMainWorld: (key, val) => { exposed[key] = val; } },
+      ipcRenderer: { invoke: (channel, payload) => { invoked.push({ channel, payload }); return Promise.resolve({ ok: true }); } },
+    };
+  };
+  const sandbox = {
+    require: fakeRequire,
+    process: { argv: ['--club-commander-version=1.1.7'], platform: 'darwin' },
+    window: { addEventListener: () => {} },
+    document: { body: null },
+  };
+  vm.runInNewContext(preloadJs, sandbox);
+  const lp = exposed.clubCommanderLanPrinter;
+  assert.ok(lp, 'clubCommanderLanPrinter exposed');
+
+  // 2-arg object form for printSilent
+  lp.printSilent('<p>Badge</p>', {
+    deviceName: 'Brother_QL_820NWB',
+    pageSizeMicrons: { width: 62000, height: 48000 },
+    copies: 2,
+    landscape: true,
+  });
+  // 3-arg form for printSilent
+  lp.printSilent('<p>Receipt</p>', 'Star_TSP143III', {
+    pageSizeMicrons: { width: 80000, height: 200000 },
+    copies: 1,
+    landscape: false,
+  });
+  // String and object forms for getBrotherRollStatus
+  lp.getBrotherRollStatus('192.168.1.71');
+  lp.getBrotherRollStatus({ host: '192.168.1.72' });
+
+  assert.deepEqual(JSON.parse(JSON.stringify(invoked)), [
+    {
+      channel: 'commander:lan-printer:print-silent',
+      payload: {
+        html: '<p>Badge</p>',
+        deviceName: 'Brother_QL_820NWB',
+        pageSizeMicrons: { width: 62000, height: 48000 },
+        copies: 2,
+        landscape: true,
+      },
+    },
+    {
+      channel: 'commander:lan-printer:print-silent',
+      payload: {
+        html: '<p>Receipt</p>',
+        deviceName: 'Star_TSP143III',
+        pageSizeMicrons: { width: 80000, height: 200000 },
+        copies: 1,
+        landscape: false,
+      },
+    },
+    {
+      channel: 'commander:lan-printer:brother-roll-status',
+      payload: { host: '192.168.1.71' },
+    },
+    {
+      channel: 'commander:lan-printer:brother-roll-status',
+      payload: { host: '192.168.1.72' },
+    },
+  ]);
 });
 
 test('The local page has a strict CSP whose script hash matches its one script', () => {

@@ -26,10 +26,13 @@ const BROTHER_QL_DPI = 300;
 const BROTHER_QL_62X48_HEIGHT_DOTS = 567; // Math.round(48 / 25.4 * 300)
 const BROTHER_QL_MIN_HEIGHT_DOTS = 1;
 const BROTHER_QL_MAX_HEIGHT_DOTS = 4000;
-const BROTHER_QL_INVALIDATE_BYTES = 200;
+const BROTHER_QL_INVALIDATE_BYTES = 400; // QL-800/810W/820NWB Raster Command Reference
 const BROTHER_QL_CONTINUOUS_MEDIA_TYPE = 0x0a;
+const BROTHER_QL_DIE_CUT_MEDIA_TYPE = 0x0b;
 const BROTHER_QL_62MM_WIDTH_MM = 62; // 0x3E
+const BROTHER_QL_CONTINUOUS_MIN_MARGIN_DOTS = 35; // 3mm at 300 DPI (0x23 0x00)
 const BROTHER_QL_MAX_MARGIN_DOTS = 600;
+const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 const BROTHER_IPP_PORT = 631;
 const BROTHER_IPP_PATH = '/ipp/print';
@@ -63,11 +66,11 @@ function normalizeMonochromeBitmap(params) {
   const raw = params && params.bitmapBytes;
   let inputBuf = null;
   if (typeof (params && params.bitmapBase64) === 'string' && params.bitmapBase64.trim()) {
-    try {
-      inputBuf = Buffer.from(params.bitmapBase64.trim(), 'base64');
-    } catch {
+    const compactB64 = params.bitmapBase64.replace(/\s+/g, '');
+    if (compactB64.length === 0 || !STRICT_BASE64_RE.test(compactB64)) {
       return { ok: false, error: 'Invalid Base64 Bitmap Data.' };
     }
+    inputBuf = Buffer.from(compactB64, 'base64');
   } else if (raw !== undefined && raw !== null) {
     inputBuf = lanPrinter.normalizePayloadBytes(raw);
   }
@@ -151,18 +154,19 @@ function normalizeMonochromeBitmap(params) {
 
 /**
  * Encode a 720-dot monochrome bitmap into a spec-compliant Brother QL-820NWB
- * `ESC i` raster byte stream for 62mm continuous rolls (DK-2205).
+ * `ESC i` raster byte stream for 62mm continuous rolls (DK-2205) or die-cut labels.
  *
  * Byte sequence:
- *  - 200-byte invalidate (`0x00` x 200)
+ *  - 400-byte invalidate (`0x00` x 400)
  *  - `ESC @` (`1B 40`) initialize
  *  - `ESC i a 01` (`1B 69 61 01`) switch to raster mode
  *  - Per copy (`1..5`):
- *      - `ESC i z` (`1B 69 7A 86 0A 3E 00 <rasterLines:u32le> <pageFlag> 00`)
+ *      - `ESC i z` (`1B 69 7A C6 <mediaType> <mediaWidthMm> 00 <rasterLines:u32le> <pageFlag> 00`)
  *      - `ESC i M 40` (`1B 69 4D 40`) auto-cut on
  *      - `ESC i A 01` (`1B 69 41 01`) cut every 1 page
  *      - `ESC i K 08` (`1B 69 4B 08`) cut at end
- *      - `ESC i d <marginLo> <marginHi>` (`1B 69 64 00 00` for zero margin)
+ *      - `ESC i d <marginLo> <marginHi>` (`1B 69 64 23 00` for 3mm continuous minimum; `00 00` for die-cut)
+ *      - `M 00` (`4D 00`) explicit uncompressed raster mode
  *      - `heightDots` lines of `g 00 5a <90 bytes>` (`67 00 5A ...`)
  *      - `0x0C` (intermediate page) or `0x1A` (final page print-and-cut)
  */
@@ -175,12 +179,20 @@ function encodeBrotherQlRaster(options) {
     return { ok: false, error: 'Invalid Brother QL Copy Count.' };
   }
 
+  const mediaType = options && options.mediaType !== undefined && options.mediaType !== null
+    ? Number(options.mediaType)
+    : BROTHER_QL_CONTINUOUS_MEDIA_TYPE;
+
+  const isContinuousMedia = mediaType === BROTHER_QL_CONTINUOUS_MEDIA_TYPE;
   const rawMargin = options && options.marginDots !== undefined && options.marginDots !== null
     ? Number(options.marginDots)
-    : 0;
+    : (isContinuousMedia ? BROTHER_QL_CONTINUOUS_MIN_MARGIN_DOTS : 0);
   if (!Number.isInteger(rawMargin) || rawMargin < 0 || rawMargin > BROTHER_QL_MAX_MARGIN_DOTS) {
     return { ok: false, error: `Margin Dots Must Be Between 0 And ${BROTHER_QL_MAX_MARGIN_DOTS}.` };
   }
+  const effectiveMargin = isContinuousMedia
+    ? Math.max(BROTHER_QL_CONTINUOUS_MIN_MARGIN_DOTS, rawMargin)
+    : rawMargin;
 
   const mediaWidthMm = options && options.mediaWidthMm !== undefined && options.mediaWidthMm !== null
     ? Number(options.mediaWidthMm)
@@ -189,13 +201,9 @@ function encodeBrotherQlRaster(options) {
     return { ok: false, error: 'Invalid Brother QL Media Width.' };
   }
 
-  const mediaType = options && options.mediaType !== undefined && options.mediaType !== null
-    ? Number(options.mediaType)
-    : BROTHER_QL_CONTINUOUS_MEDIA_TYPE;
-
   const { rowsBuffer, heightDots } = normalized;
   const linePacketSize = 3 + BROTHER_QL_BYTES_PER_LINE; // g 00 5a + 90 bytes = 93
-  const pageHeaderSize = 13 + 4 + 4 + 4 + 5; // ESC i z + M + A + K + d = 30
+  const pageHeaderSize = 13 + 4 + 4 + 4 + 5 + 2; // ESC i z + M + A + K + d + M00 = 32
   const pageSize = pageHeaderSize + heightDots * linePacketSize + 1;
   const totalBytes = BROTHER_QL_INVALIDATE_BYTES + 2 + 4 + copies * pageSize;
 
@@ -204,7 +212,7 @@ function encodeBrotherQlRaster(options) {
   }
 
   const out = Buffer.alloc(totalBytes, 0);
-  let pos = BROTHER_QL_INVALIDATE_BYTES; // 200 zero bytes already filled
+  let pos = BROTHER_QL_INVALIDATE_BYTES; // 400 zero bytes already filled
 
   // ESC @ (initialize)
   out[pos++] = 0x1b;
@@ -221,8 +229,8 @@ function encodeBrotherQlRaster(options) {
     out[pos++] = 0x1b;
     out[pos++] = 0x69;
     out[pos++] = 0x7a;
-    out[pos++] = 0x86; // PI_QUALITY (0x80) | PI_WIDTH (0x04) | PI_KIND (0x02)
-    out[pos++] = mediaType & 0xff; // 0x0A = continuous length tape
+    out[pos++] = 0xc6; // PI_RECOVER (0x80) | PI_QUALITY (0x40) | PI_WIDTH (0x04) | PI_KIND (0x02)
+    out[pos++] = mediaType & 0xff; // 0x0A = continuous length tape, 0x0B = die-cut labels
     out[pos++] = mediaWidthMm & 0xff; // 0x3E = 62mm
     out[pos++] = 0x00; // length = 0 for continuous roll
     out.writeUInt32LE(heightDots, pos);
@@ -248,12 +256,16 @@ function encodeBrotherQlRaster(options) {
     out[pos++] = 0x4b;
     out[pos++] = 0x08;
 
-    // ESC i d <marginLo> <marginHi> (00 00 = zero margin)
+    // ESC i d <marginLo> <marginHi> (min 35 dots / 3mm for continuous tape; 0 default for die-cut)
     out[pos++] = 0x1b;
     out[pos++] = 0x69;
     out[pos++] = 0x64;
-    out[pos++] = rawMargin & 0xff;
-    out[pos++] = (rawMargin >> 8) & 0xff;
+    out[pos++] = effectiveMargin & 0xff;
+    out[pos++] = (effectiveMargin >> 8) & 0xff;
+
+    // M 00 (explicit uncompressed raster transfer mode)
+    out[pos++] = 0x4d;
+    out[pos++] = 0x00;
 
     // Raster lines: g 00 5a <90 bytes>
     for (let y = 0; y < heightDots; y += 1) {
@@ -378,14 +390,17 @@ const FONT_5X7 = Object.freeze({
   '~': [0x00, 0x08, 0x15, 0x02, 0x00, 0x00, 0x00],
 });
 
-// --- Pure-JS ISO/IEC 18004 QR Code Generator (Versions 1..4, Level L) -------
+// --- Pure-JS ISO/IEC 18004 QR Code Generator (Versions 1..6, Level L) -------
 
 const QR_VERSIONS_L = [
-  { version: 1, size: 21, dataCw: 19, ecCw: 7, maxBytes: 17, align: null },
-  { version: 2, size: 25, dataCw: 34, ecCw: 10, maxBytes: 32, align: 18 },
-  { version: 3, size: 29, dataCw: 55, ecCw: 15, maxBytes: 53, align: 22 },
-  { version: 4, size: 33, dataCw: 80, ecCw: 20, maxBytes: 78, align: 26 },
+  { version: 1, size: 21, dataCw: 19, blocks: 1, ecCwPerBlock: 7, maxBytes: 17, align: null },
+  { version: 2, size: 25, dataCw: 34, blocks: 1, ecCwPerBlock: 10, maxBytes: 32, align: 18 },
+  { version: 3, size: 29, dataCw: 55, blocks: 1, ecCwPerBlock: 15, maxBytes: 53, align: 22 },
+  { version: 4, size: 33, dataCw: 80, blocks: 1, ecCwPerBlock: 20, maxBytes: 78, align: 26 },
+  { version: 5, size: 37, dataCw: 108, blocks: 1, ecCwPerBlock: 26, maxBytes: 106, align: 30 },
+  { version: 6, size: 41, dataCw: 136, blocks: 2, ecCwPerBlock: 18, maxBytes: 134, align: 34 },
 ];
+const BROTHER_QL_MAX_QR_BYTES = QR_VERSIONS_L[QR_VERSIONS_L.length - 1].maxBytes;
 
 // GF(256) with primitive polynomial 0x11D for QR Reed-Solomon.
 const GF_EXP = new Uint8Array(512);
@@ -431,16 +446,20 @@ function computeReedSolomon(dataBytes, ecCount) {
 }
 
 /**
- * Generate a scannable ISO/IEC 18004 QR Code matrix (Versions 1..4, Level L,
- * Byte mode, Mask 0) as `{ size, modules }` where `modules[r * size + c]` is 0 or 1.
+ * Generate a scannable ISO/IEC 18004 QR Code matrix (Versions 1..6, Level L,
+ * Byte mode, Mask 0) as `{ version, size, modules }` where `modules[r * size + c]` is 0 or 1.
+ * Throws RangeError if payload exceeds Version 6-L capacity (134 UTF-8 bytes) — never truncates.
  */
 function generateQrMatrix(text) {
   if (typeof text !== 'string' || !text.trim()) return null;
-  let payload = Buffer.from(text.trim(), 'utf8');
-  if (payload.length > 78) {
-    payload = payload.subarray(0, 78);
+  const payload = Buffer.from(text.trim(), 'utf8');
+  if (payload.length > BROTHER_QL_MAX_QR_BYTES) {
+    throw new RangeError('QR Payload Exceeds Maximum Supported Length.');
   }
-  const spec = QR_VERSIONS_L.find((v) => payload.length <= v.maxBytes) || QR_VERSIONS_L[QR_VERSIONS_L.length - 1];
+  const spec = QR_VERSIONS_L.find((v) => payload.length <= v.maxBytes);
+  if (!spec) {
+    throw new RangeError('QR Payload Exceeds Maximum Supported Length.');
+  }
 
   // Build bit stream: Byte mode (0100), 8-bit length, payload bytes, terminator, pad bytes.
   const bits = [];
@@ -467,8 +486,26 @@ function generateQrMatrix(text) {
     padIdx += 1;
   }
 
-  const ecCw = computeReedSolomon(dataCw, spec.ecCw);
-  const allCodewords = dataCw.concat(ecCw);
+  // Split into ISO/IEC 18004 EC blocks (1 block for V1..V5-L, 2 interleaved blocks for V6-L).
+  const blockDataLen = spec.dataCw / spec.blocks;
+  const dataBlocks = [];
+  const ecBlocks = [];
+  for (let b = 0; b < spec.blocks; b += 1) {
+    const slice = dataCw.slice(b * blockDataLen, (b + 1) * blockDataLen);
+    dataBlocks.push(slice);
+    ecBlocks.push(computeReedSolomon(slice, spec.ecCwPerBlock));
+  }
+  const allCodewords = [];
+  for (let i = 0; i < blockDataLen; i += 1) {
+    for (let b = 0; b < spec.blocks; b += 1) {
+      allCodewords.push(dataBlocks[b][i]);
+    }
+  }
+  for (let i = 0; i < spec.ecCwPerBlock; i += 1) {
+    for (let b = 0; b < spec.blocks; b += 1) {
+      allCodewords.push(ecBlocks[b][i]);
+    }
+  }
 
   const size = spec.size;
   const modules = new Uint8Array(size * size);
@@ -505,7 +542,7 @@ function generateQrMatrix(text) {
     setFixed(i, 6, (i & 1) === 0);
   }
 
-  // Alignment pattern for V2..V4.
+  // Alignment pattern for V2..V6.
   if (spec.align !== null) {
     const center = spec.align;
     for (let dr = -2; dr <= 2; dr += 1) {
@@ -657,7 +694,7 @@ function wrapLines(text, maxCharsPerLine, maxLines) {
 /**
  * Render a Club Commander 62x48mm member sticker into a 720-dot monochrome bitmap.
  * Supports light (white background, black ink) and dark (inverted card with white
- * QR quiet zone) themes.
+ * QR quiet zone) themes, plus optional thermal density ('normal' | 'crisp' | 'bold').
  */
 function renderMemberStickerBitmap(sticker) {
   if (!sticker || typeof sticker !== 'object') {
@@ -667,8 +704,15 @@ function renderMemberStickerBitmap(sticker) {
   const clubName = sanitizeStickerText(sticker.clubName, 40);
   const tier = sanitizeStickerText(sticker.tier, 24);
   const memberNumber = sanitizeStickerText(sticker.memberNumber, 32);
-  const qrCode = sanitizeStickerText(sticker.qrCode, 128);
+  const qrCode = typeof sticker.qrCode === 'string'
+    ? sticker.qrCode.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim()
+    : '';
   const theme = sticker.theme === 'dark' ? 'dark' : 'light';
+  const rawDensity = typeof sticker.density === 'string' ? sticker.density.trim().toLowerCase() : '';
+  if (rawDensity && rawDensity !== 'normal' && rawDensity !== 'crisp' && rawDensity !== 'bold') {
+    return { ok: false, error: 'Sticker Density Must Be normal, crisp, Or bold.' };
+  }
+  const density = rawDensity || 'normal';
   const heightDots = sticker.heightDots !== undefined && sticker.heightDots !== null
     ? Number(sticker.heightDots)
     : BROTHER_QL_62X48_HEIGHT_DOTS;
@@ -680,51 +724,70 @@ function renderMemberStickerBitmap(sticker) {
     return { ok: false, error: 'Sticker Height Must Be Between 180 And 4000 Dots.' };
   }
 
+  let qr = null;
+  if (qrCode) {
+    if (Buffer.byteLength(qrCode, 'utf8') > BROTHER_QL_MAX_QR_BYTES) {
+      return { ok: false, error: 'QR Payload Exceeds Maximum Supported Length.' };
+    }
+    try {
+      qr = generateQrMatrix(qrCode);
+    } catch (err) {
+      return { ok: false, error: (err && err.message) || 'QR Payload Exceeds Maximum Supported Length.' };
+    }
+  }
+
   const isDark = theme === 'dark';
   const fg = !isDark; // Ink color for primary text
   const bg = isDark;  // Canvas background
+  const borderThickness = density === 'crisp' ? 3 : density === 'bold' ? 5 : 4;
+  const primaryBold = density !== 'crisp';
+  const secondaryBold = density === 'bold';
 
   const canvas = createBitmapCanvas(BROTHER_QL_HEAD_DOTS, heightDots, false);
-  // Keep 18-dot horizontal safe margin (inside 696-dot printable region of 62mm tape).
+  // Keep 20-dot horizontal safe margin (inside 696-dot printable region of 62mm tape).
   const marginX = 20;
   const marginY = 14;
   const cardW = BROTHER_QL_HEAD_DOTS - marginX * 2;
   const cardH = heightDots - marginY * 2;
 
   canvas.fillRect(marginX, marginY, cardW, cardH, bg);
-  canvas.strokeRect(marginX, marginY, cardW, cardH, 4, true);
+  canvas.strokeRect(marginX, marginY, cardW, cardH, borderThickness, true);
 
-  // Header bar with club name
+  // Header bar with club name (truncated/fitted strictly inside cardW - 32)
   const headerH = 82;
   canvas.fillRect(marginX + 4, marginY + 4, cardW - 8, headerH, !isDark);
   if (isDark) {
     canvas.fillRect(marginX + 4, marginY + 4 + headerH, cardW - 8, 3, true);
   }
-  const clubLabel = (clubName || 'CLUB COMMANDER').toUpperCase();
-  const clubScale = clubLabel.length > 22 ? 3 : 4;
+  const rawClubLabel = (clubName || 'CLUB COMMANDER').toUpperCase();
+  const clubScale = rawClubLabel.length > 22 ? 3 : 4;
+  const clubAvailW = cardW - 32;
+  const maxClubChars = Math.max(1, Math.floor(clubAvailW / (6 * clubScale)));
+  const clubLabel = canvas.measureText(rawClubLabel, clubScale) + (primaryBold ? 1 : 0) > clubAvailW
+    ? rawClubLabel.slice(0, maxClubChars)
+    : rawClubLabel;
   const clubTextW = canvas.measureText(clubLabel, clubScale);
   const clubX = marginX + Math.max(16, Math.floor((cardW - clubTextW) / 2));
   const clubY = marginY + 4 + Math.floor((headerH - 7 * clubScale) / 2);
-  canvas.drawText(clubLabel, clubX, clubY, clubScale, isDark, true);
+  canvas.drawText(clubLabel, clubX, clubY, clubScale, isDark, primaryBold);
 
   // Body layout
   const bodyTop = marginY + 4 + headerH + 22;
   const bodyBottom = marginY + cardH - 18;
   const bodyHeight = bodyBottom - bodyTop;
-  const qr = qrCode ? generateQrMatrix(qrCode) : null;
 
   let textMaxW = cardW - 44;
   if (qr) {
     const maxQrBox = Math.min(250, bodyHeight - 8);
-    const quietModules = 2;
+    // Prefer 4-module ISO/IEC 18004 quiet zone when QR size permits; minimum 3 quiet modules.
+    const quietModules = Math.floor(maxQrBox / (qr.size + 8)) >= 4 ? 4 : 3;
     const modulePx = Math.max(4, Math.floor(maxQrBox / (qr.size + quietModules * 2)));
     const qrBoxPx = modulePx * (qr.size + quietModules * 2);
     const qrX = marginX + cardW - qrBoxPx - 20;
     const qrY = bodyTop + Math.floor((bodyHeight - qrBoxPx) / 2);
 
-    // Always draw crisp white quiet zone behind QR code so optical scanners work in both themes.
+    // Draw unobstructed white quiet zone behind QR code (no inner black border) for reliable 2D scanning.
     canvas.fillRect(qrX, qrY, qrBoxPx, qrBoxPx, false);
-    canvas.strokeRect(qrX, qrY, qrBoxPx, qrBoxPx, 2, true);
     for (let r = 0; r < qr.size; r += 1) {
       for (let c = 0; c < qr.size; c += 1) {
         if (qr.modules[r * qr.size + c]) {
@@ -750,22 +813,28 @@ function renderMemberStickerBitmap(sticker) {
     const maxChars = Math.max(8, Math.floor(textMaxW / (6 * nameScale)));
     const lines = wrapLines(memberName, maxChars, 2);
     for (const line of lines) {
-      canvas.drawText(line, textX, cursorY, nameScale, fg, true);
+      canvas.drawText(line, textX, cursorY, nameScale, fg, primaryBold);
       cursorY += 7 * nameScale + 14;
     }
     cursorY += 8;
   }
 
-  // Tier pill badge
+  // Tier pill badge (fitted strictly inside pillW so long tiers never overflow onto QR)
   if (tier) {
-    const tierLabel = tier.toUpperCase();
+    const rawTierLabel = tier.toUpperCase();
     const tierScale = 3;
     const pillPadX = 16;
     const pillPadY = 10;
-    const pillW = Math.min(textMaxW, canvas.measureText(tierLabel, tierScale) + pillPadX * 2);
+    let pillW = Math.min(textMaxW, canvas.measureText(rawTierLabel, tierScale) + pillPadX * 2);
+    let tierLabel = rawTierLabel;
+    if (canvas.measureText(rawTierLabel, tierScale) + (primaryBold ? 1 : 0) > pillW - pillPadX * 2) {
+      const maxTierChars = Math.max(1, Math.floor((pillW - pillPadX * 2) / (6 * tierScale)));
+      tierLabel = rawTierLabel.slice(0, maxTierChars);
+      pillW = Math.min(textMaxW, canvas.measureText(tierLabel, tierScale) + pillPadX * 2);
+    }
     const pillH = 7 * tierScale + pillPadY * 2;
     canvas.fillRect(textX, cursorY, pillW, pillH, fg);
-    canvas.drawText(tierLabel, textX + pillPadX, cursorY + pillPadY, tierScale, !fg, true);
+    canvas.drawText(tierLabel, textX + pillPadX, cursorY + pillPadY, tierScale, !fg, primaryBold);
     cursorY += pillH + 20;
   }
 
@@ -774,7 +843,7 @@ function renderMemberStickerBitmap(sticker) {
     const numScale = 3;
     const numY = Math.max(cursorY, bodyBottom - 7 * numScale - 12);
     const maxNumChars = Math.max(8, Math.floor(textMaxW / (6 * numScale)));
-    canvas.drawText(memberNumber.slice(0, maxNumChars), textX, numY, numScale, fg, false);
+    canvas.drawText(memberNumber.slice(0, maxNumChars), textX, numY, numScale, fg, secondaryBold);
   }
 
   return {
@@ -783,6 +852,7 @@ function renderMemberStickerBitmap(sticker) {
     widthDots: BROTHER_QL_HEAD_DOTS,
     heightDots,
     theme,
+    density,
   };
 }
 
@@ -818,13 +888,17 @@ function validateBrotherQlPayload(params, options) {
 
   let mode = 'bitmap';
   let encodeInput;
+  // Brother QL thermal head prints bit 7 of byte 0 on the right side of the roll,
+  // so both raw monochrome bitmaps and structured stickers mirror horizontally by
+  // default unless caller explicitly overrides mirrorX=false.
+  const mirrorX = params.mirrorX === undefined ? true : Boolean(params.mirrorX);
   if (hasRawBitmap) {
     encodeInput = {
       bitmapBase64: params.bitmapBase64,
       bitmapBytes: params.bitmapBytes,
       widthDots: params.widthDots,
       heightDots: params.heightDots,
-      mirrorX: Boolean(params.mirrorX),
+      mirrorX,
       copies,
       marginDots: params.marginDots,
       mediaWidthMm: params.mediaWidthMm,
@@ -832,12 +906,13 @@ function validateBrotherQlPayload(params, options) {
     };
   } else {
     mode = 'sticker';
-    const stickerSource = params.sticker && typeof params.sticker === 'object' ? params.sticker : params;
+    const stickerSource = params.sticker && typeof params.sticker === 'object'
+      ? (params.density !== undefined && params.sticker.density === undefined
+          ? Object.assign({}, params.sticker, { density: params.density })
+          : params.sticker)
+      : params;
     const rendered = renderMemberStickerBitmap(stickerSource);
     if (!rendered.ok) return rendered;
-    // Brother QL thermal head prints bit 7 of byte 0 on the right side of the roll,
-    // so structured stickers mirror horizontally by default unless caller overrides mirrorX=false.
-    const mirrorX = params.mirrorX === undefined ? true : Boolean(params.mirrorX);
     encodeInput = {
       bitmapBytes: rendered.bitmapBytes,
       widthDots: rendered.widthDots,
@@ -944,6 +1019,7 @@ function buildIppGetPrinterAttributesRequest(host, port = BROTHER_IPP_PORT, ippP
     encodeIppAttribute(0x48, 'attributes-natural-language', 'en'),
     encodeIppAttribute(0x45, 'printer-uri', uri),
     encodeIppAttribute(0x44, 'requested-attributes', 'media-ready'),
+    encodeIppAttribute(0x44, '', 'media-col-ready'),
     encodeIppAttribute(0x44, '', 'media-default'),
     encodeIppAttribute(0x44, '', 'printer-state'),
     encodeIppAttribute(0x44, '', 'printer-state-reasons'),
@@ -953,8 +1029,43 @@ function buildIppGetPrinterAttributesRequest(host, port = BROTHER_IPP_PORT, ippP
   return Buffer.concat([header, ...attrs, endTag]);
 }
 
+function decodeIppValue(tag, valSlice) {
+  const valLen = valSlice.length;
+  if (tag === 0x21 || tag === 0x23) {
+    // integer / enum
+    return valLen === 4 ? valSlice.readInt32BE(0) : null;
+  }
+  if (tag === 0x22) {
+    // boolean
+    return valLen === 1 ? valSlice[0] !== 0 : null;
+  }
+  if (tag === 0x33) {
+    // rangeOfInteger
+    return valLen === 8
+      ? { min: valSlice.readInt32BE(0), max: valSlice.readInt32BE(4) }
+      : null;
+  }
+  if (tag >= 0x41 && tag <= 0x49) {
+    // textWithoutLanguage, nameWithoutLanguage, keyword, uri, uriScheme, charset, naturalLanguage, mimeMediaType
+    return valSlice.toString('utf8');
+  }
+  if (tag === 0x35 || tag === 0x36) {
+    // textWithLanguage / nameWithLanguage
+    if (valLen >= 4) {
+      const langLen = valSlice.readUInt16BE(0);
+      const textOff = 2 + langLen;
+      if (textOff + 2 <= valLen) {
+        const textLen = valSlice.readUInt16BE(textOff);
+        return valSlice.toString('utf8', textOff + 2, Math.min(valLen, textOff + 2 + textLen));
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Parse an RFC 8010 binary IPP response into `{ ok, version, statusCode, requestId, attributes }`.
+ * Supports top-level attributes and RFC 8010 collection attributes (e.g. `media-col-ready`).
  */
 function parseIppAttributesResponse(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 8) {
@@ -967,7 +1078,7 @@ function parseIppAttributesResponse(buf) {
 
   let pos = 8;
   let currentName = null;
-  let collectionDepth = 0;
+  const collectionStack = [];
 
   while (pos < buf.length) {
     const tag = buf[pos++];
@@ -976,6 +1087,7 @@ function parseIppAttributesResponse(buf) {
     // Delimiter tags (operation/job/printer/unsupported attributes)
     if (tag >= 0x00 && tag <= 0x0f) {
       currentName = null;
+      collectionStack.length = 0;
       continue;
     }
 
@@ -995,16 +1107,49 @@ function parseIppAttributesResponse(buf) {
 
     if (tag === 0x34) {
       // begCollection
-      collectionDepth += 1;
+      if (collectionStack.length === 0) {
+        if (nameLen > 0) currentName = name;
+        collectionStack.push({ attrName: currentName, memberName: null, obj: Object.create(null) });
+      } else {
+        const parent = collectionStack[collectionStack.length - 1];
+        collectionStack.push({ attrName: parent.memberName, memberName: null, obj: Object.create(null) });
+      }
       continue;
     }
     if (tag === 0x37) {
       // endCollection
-      collectionDepth = Math.max(0, collectionDepth - 1);
+      const finished = collectionStack.pop();
+      if (finished && finished.attrName) {
+        if (collectionStack.length === 0) {
+          if (!Array.isArray(attributes[finished.attrName])) {
+            attributes[finished.attrName] = [];
+          }
+          attributes[finished.attrName].push(finished.obj);
+        } else {
+          const parent = collectionStack[collectionStack.length - 1];
+          if (!Array.isArray(parent.obj[finished.attrName])) {
+            parent.obj[finished.attrName] = [];
+          }
+          parent.obj[finished.attrName].push(finished.obj);
+        }
+      }
       continue;
     }
-    if (collectionDepth > 0) {
-      // Skip nested collection member fields for top-level attribute map
+    if (collectionStack.length > 0) {
+      const top = collectionStack[collectionStack.length - 1];
+      if (tag === 0x4a) {
+        // memberAttrName
+        top.memberName = valSlice.toString('utf8');
+        continue;
+      }
+      if (!top.memberName) continue;
+      const memberVal = decodeIppValue(tag, valSlice);
+      if (memberVal !== undefined && memberVal !== null) {
+        if (!Array.isArray(top.obj[top.memberName])) {
+          top.obj[top.memberName] = [];
+        }
+        top.obj[top.memberName].push(memberVal);
+      }
       continue;
     }
 
@@ -1013,28 +1158,7 @@ function parseIppAttributesResponse(buf) {
     }
     if (!currentName) continue;
 
-    let decodedValue;
-    if (tag === 0x21 || tag === 0x23) {
-      // integer / enum
-      decodedValue = valLen === 4 ? valSlice.readInt32BE(0) : null;
-    } else if (tag === 0x22) {
-      // boolean
-      decodedValue = valLen === 1 ? valSlice[0] !== 0 : null;
-    } else if (tag >= 0x41 && tag <= 0x49) {
-      // textWithoutLanguage, nameWithoutLanguage, keyword, uri, uriScheme, charset, naturalLanguage, mimeMediaType
-      decodedValue = valSlice.toString('utf8');
-    } else if (tag === 0x35 || tag === 0x36) {
-      // textWithLanguage / nameWithLanguage
-      if (valLen >= 4) {
-        const langLen = valSlice.readUInt16BE(0);
-        const textOff = 2 + langLen;
-        if (textOff + 2 <= valLen) {
-          const textLen = valSlice.readUInt16BE(textOff);
-          decodedValue = valSlice.toString('utf8', textOff + 2, Math.min(valLen, textOff + 2 + textLen));
-        }
-      }
-    }
-
+    const decodedValue = decodeIppValue(tag, valSlice);
     if (decodedValue !== undefined && decodedValue !== null) {
       if (!Array.isArray(attributes[currentName])) {
         attributes[currentName] = [];
@@ -1052,17 +1176,55 @@ function parseIppAttributesResponse(buf) {
   };
 }
 
+function extractMediaColReadyDimensions(mediaColReady) {
+  if (!Array.isArray(mediaColReady)) return null;
+  for (const col of mediaColReady) {
+    if (!col || typeof col !== 'object') continue;
+    const mediaSize = Array.isArray(col['media-size']) && col['media-size'][0] && typeof col['media-size'][0] === 'object'
+      ? col['media-size'][0]
+      : col;
+    const xVals = Array.isArray(mediaSize['x-dimension']) ? mediaSize['x-dimension'] : [];
+    const yVals = Array.isArray(mediaSize['y-dimension']) ? mediaSize['y-dimension'] : [];
+    const xRaw = xVals.find((v) => typeof v === 'number' && Number.isFinite(v) && v > 0);
+    if (xRaw === undefined) continue;
+
+    const loadedWidthMm = Math.round(xRaw / 100);
+    let loadedLengthMm = null;
+    let isContinuousRoll = false;
+    const yRaw = yVals.length > 0 ? yVals[0] : undefined;
+    if (yRaw && typeof yRaw === 'object' && Number.isFinite(yRaw.min) && Number.isFinite(yRaw.max)) {
+      // PWG rangeOfInteger y-dimension indicates a variable-length continuous roll.
+      loadedLengthMm = 0;
+      isContinuousRoll = true;
+    } else if (typeof yRaw === 'number' && Number.isFinite(yRaw) && yRaw >= 0) {
+      loadedLengthMm = Math.round(yRaw / 100);
+      if (loadedLengthMm === 0 || loadedLengthMm >= 1000) {
+        isContinuousRoll = true;
+      }
+    }
+
+    const mediaTypes = Array.isArray(col['media-type']) ? col['media-type'] : [];
+    if (mediaTypes.some((t) => typeof t === 'string' && /continuous|roll/i.test(t))) {
+      isContinuousRoll = true;
+    }
+
+    return { loadedWidthMm, loadedLengthMm, isContinuousRoll };
+  }
+  return null;
+}
+
 /**
- * Interpret Brother QL `media-ready` / `media-default` IPP keywords into
+ * Interpret Brother QL `media-ready` / `media-col-ready` / `media-default` IPP attributes into
  * `{ loadedWidthMm, loadedLengthMm, isContinuousRoll, is62mm, mediaReady, warning }`.
  */
-function parseBrotherMediaReady(mediaValues, stateReasons) {
+function parseBrotherMediaReady(mediaValues, stateReasons, options) {
   const mediaReady = (Array.isArray(mediaValues) ? mediaValues : [])
     .filter((v) => typeof v === 'string' && v.trim().length > 0)
     .map((v) => v.trim());
   const reasons = (Array.isArray(stateReasons) ? stateReasons : [])
     .filter((v) => typeof v === 'string')
     .map((v) => v.toLowerCase());
+  const fromMediaDefault = Boolean(options && options.fromMediaDefault);
 
   const mediaEmpty = reasons.some((r) => r.includes('media-empty') || r.includes('media-needed'));
 
@@ -1074,7 +1236,7 @@ function parseBrotherMediaReady(mediaValues, stateReasons) {
     const lower = raw.toLowerCase();
     if (lower === 'none' || lower === 'unknown' || lower === 'no-media') continue;
 
-    // Match PWG dimensions like roll_max_62x3000mm, om_62x0mm_62x0mm, om_29x90mm_29x90mm, custom_62x48mm
+    // Match PWG dimensions like roll_max_62x3000mm, om_62x0mm_62x0mm, om_29x90mm_29x90mm, custom_62x48mm, oe_2.4x118in
     const mmDim = lower.match(/(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)mm/);
     const inDim = !mmDim ? lower.match(/(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)in/) : null;
     const singleMm = !mmDim && !inDim ? lower.match(/(?:^|[_\-\s])(\d{2})mm(?:$|[_\-\s])/) : null;
@@ -1102,14 +1264,24 @@ function parseBrotherMediaReady(mediaValues, stateReasons) {
     if (loadedWidthMm !== null) break;
   }
 
-  const is62mm = loadedWidthMm === BROTHER_QL_62MM_WIDTH_MM;
+  if (loadedWidthMm === null && options && Array.isArray(options.mediaColReady)) {
+    const colDims = extractMediaColReadyDimensions(options.mediaColReady);
+    if (colDims) {
+      loadedWidthMm = colDims.loadedWidthMm;
+      loadedLengthMm = colDims.loadedLengthMm;
+      isContinuousRoll = colDims.isContinuousRoll;
+    }
+  }
+
+  // Never report is62mm=true when mediaEmpty is set; allow +/-1mm tolerance for US-imperial 2.4in (=61mm).
+  const is62mm = !mediaEmpty && loadedWidthMm !== null && Math.abs(loadedWidthMm - BROTHER_QL_62MM_WIDTH_MM) <= 1;
 
   let warning = null;
   if (mediaEmpty || loadedWidthMm === null) {
     warning = 'No Tape Roll Detected In Brother QL Printer. Load A 62mm Continuous Roll (DK-2205).';
   } else if (!is62mm) {
     warning = `Wrong Tape Width Loaded (${loadedWidthMm}mm). Club Commander Stickers Require A 62mm Continuous Roll (DK-2205).`;
-  } else if (!isContinuousRoll) {
+  } else if (!isContinuousRoll && !fromMediaDefault && loadedLengthMm !== null && loadedLengthMm > 0) {
     warning = `Die-Cut 62mm Labels Detected (${loadedWidthMm}x${loadedLengthMm}mm) Instead Of A Continuous Roll. Load A 62mm Continuous Roll (DK-2205).`;
   }
 
@@ -1124,8 +1296,8 @@ function parseBrotherMediaReady(mediaValues, stateReasons) {
 }
 
 /**
- * Probe a Brother QL printer's IPP `media-ready` attribute over local IPP
- * (`http://<host>:631/ipp/print`) and report loaded roll width & warnings.
+ * Probe a Brother QL printer's IPP `media-ready` / `media-col-ready` attributes over local IPP
+ * (`http://<host>:631/ipp/print`) and report loaded roll width, length, & warnings.
  */
 function probeBrotherRollStatus(params, options) {
   const host = lanPrinter.validateHost(params && params.host, options);
@@ -1133,6 +1305,7 @@ function probeBrotherRollStatus(params, options) {
     return Promise.resolve({
       ok: false,
       loadedWidthMm: null,
+      loadedLengthMm: null,
       isContinuousRoll: false,
       is62mm: false,
       mediaReady: [],
@@ -1151,13 +1324,30 @@ function probeBrotherRollStatus(params, options) {
 
   return new Promise((resolve) => {
     let settled = false;
+    let req = null;
     const finish = (result) => {
       if (settled) return;
       settled = true;
+      clearTimeout(hardTimer);
       resolve(result);
     };
 
-    const req = http.request(
+    const hardTimer = setTimeout(() => {
+      try { if (req) req.destroy(); } catch { /* ignore */ }
+      finish({
+        ok: false,
+        host,
+        loadedWidthMm: null,
+        loadedLengthMm: null,
+        isContinuousRoll: false,
+        is62mm: false,
+        mediaReady: [],
+        warning: `Brother QL IPP Roll Check Timed Out At ${host}:${ippPort}.`,
+        error: `Brother QL IPP Roll Check Timed Out At ${host}:${ippPort}.`,
+      });
+    }, timeoutMs);
+
+    req = http.request(
       {
         host,
         port: ippPort,
@@ -1178,6 +1368,7 @@ function probeBrotherRollStatus(params, options) {
             ok: false,
             host,
             loadedWidthMm: null,
+            loadedLengthMm: null,
             isContinuousRoll: false,
             is62mm: false,
             mediaReady: [],
@@ -1189,19 +1380,37 @@ function probeBrotherRollStatus(params, options) {
 
         const chunks = [];
         let total = 0;
+        let abortedOversized = false;
         res.on('data', (chunk) => {
-          if (total >= MAX_IPP_RESPONSE_BYTES) return;
-          const remaining = MAX_IPP_RESPONSE_BYTES - total;
-          chunks.push(chunk.length > remaining ? chunk.subarray(0, remaining) : chunk);
-          total += Math.min(chunk.length, remaining);
+          if (settled || abortedOversized) return;
+          if (total + chunk.length >= MAX_IPP_RESPONSE_BYTES) {
+            abortedOversized = true;
+            try { req.destroy(); } catch { /* ignore */ }
+            finish({
+              ok: false,
+              host,
+              loadedWidthMm: null,
+              loadedLengthMm: null,
+              isContinuousRoll: false,
+              is62mm: false,
+              mediaReady: [],
+              warning: 'Brother IPP Response Exceeded Maximum Size Limit.',
+              error: 'Brother IPP Response Exceeded Maximum Size Limit.',
+            });
+            return;
+          }
+          chunks.push(chunk);
+          total += chunk.length;
         });
         res.on('end', () => {
+          if (settled || abortedOversized) return;
           const parsed = parseIppAttributesResponse(Buffer.concat(chunks, total));
           if (!parsed.ok) {
             finish({
               ok: false,
               host,
               loadedWidthMm: null,
+              loadedLengthMm: null,
               isContinuousRoll: false,
               is62mm: false,
               mediaReady: [],
@@ -1212,19 +1421,39 @@ function probeBrotherRollStatus(params, options) {
           }
 
           const attrs = parsed.attributes;
-          const mediaList = Array.isArray(attrs['media-ready']) && attrs['media-ready'].length > 0
-            ? attrs['media-ready']
-            : (Array.isArray(attrs['media-default']) ? attrs['media-default'] : []);
+          const mediaReadyAttr = Array.isArray(attrs['media-ready']) ? attrs['media-ready'] : [];
+          const mediaColReadyAttr = Array.isArray(attrs['media-col-ready']) ? attrs['media-col-ready'] : [];
+          const mediaDefaultAttr = Array.isArray(attrs['media-default']) ? attrs['media-default'] : [];
           const reasons = Array.isArray(attrs['printer-state-reasons']) ? attrs['printer-state-reasons'] : [];
           const model = Array.isArray(attrs['printer-make-and-model']) && attrs['printer-make-and-model'][0]
             ? String(attrs['printer-make-and-model'][0])
             : '';
 
-          const status = parseBrotherMediaReady(mediaList, reasons);
+          const hasUsableMediaReady = mediaReadyAttr.some((v) => {
+            if (typeof v !== 'string') return false;
+            const lower = v.trim().toLowerCase();
+            return lower.length > 0 && lower !== 'none' && lower !== 'unknown' && lower !== 'no-media';
+          });
+          const hasUsableMediaColReady = !hasUsableMediaReady && Boolean(extractMediaColReadyDimensions(mediaColReadyAttr));
+
+          let mediaList = [];
+          let fromMediaDefault = false;
+          if (hasUsableMediaReady) {
+            mediaList = mediaReadyAttr;
+          } else if (!hasUsableMediaColReady && mediaDefaultAttr.length > 0) {
+            mediaList = mediaDefaultAttr;
+            fromMediaDefault = true;
+          }
+
+          const status = parseBrotherMediaReady(mediaList, reasons, {
+            mediaColReady: hasUsableMediaColReady ? mediaColReadyAttr : [],
+            fromMediaDefault,
+          });
           finish({
             ok: true,
             host,
             loadedWidthMm: status.loadedWidthMm,
+            loadedLengthMm: status.loadedLengthMm,
             isContinuousRoll: status.isContinuousRoll,
             is62mm: status.is62mm,
             mediaReady: status.mediaReady,
@@ -1237,6 +1466,7 @@ function probeBrotherRollStatus(params, options) {
             ok: false,
             host,
             loadedWidthMm: null,
+            loadedLengthMm: null,
             isContinuousRoll: false,
             is62mm: false,
             mediaReady: [],
@@ -1253,6 +1483,7 @@ function probeBrotherRollStatus(params, options) {
         ok: false,
         host,
         loadedWidthMm: null,
+        loadedLengthMm: null,
         isContinuousRoll: false,
         is62mm: false,
         mediaReady: [],
@@ -1266,6 +1497,7 @@ function probeBrotherRollStatus(params, options) {
         ok: false,
         host,
         loadedWidthMm: null,
+        loadedLengthMm: null,
         isContinuousRoll: false,
         is62mm: false,
         mediaReady: [],
@@ -1290,9 +1522,13 @@ module.exports = {
   BROTHER_QL_MAX_HEIGHT_DOTS,
   BROTHER_QL_INVALIDATE_BYTES,
   BROTHER_QL_CONTINUOUS_MEDIA_TYPE,
+  BROTHER_QL_DIE_CUT_MEDIA_TYPE,
   BROTHER_QL_62MM_WIDTH_MM,
+  BROTHER_QL_CONTINUOUS_MIN_MARGIN_DOTS,
+  BROTHER_QL_MAX_QR_BYTES,
   BROTHER_IPP_PORT,
   BROTHER_IPP_PATH,
+  MAX_IPP_RESPONSE_BYTES,
   normalizeMonochromeBitmap,
   encodeBrotherQlRaster,
   generateQrMatrix,

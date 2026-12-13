@@ -6,6 +6,7 @@ const http = require('node:http');
 const {
   LOCAL_BRIDGE_HOST,
   LOCAL_BRIDGE_PORT,
+  REQUEST_TIMEOUT_MS,
   isTrustedBridgeOrigin,
   isValidLoopbackHostHeader,
   createLocalPrintBridge,
@@ -287,7 +288,7 @@ test('Local print bridge serves enhanced /print-silent options, GET /brother-rol
     assert.equal(health.json.capabilities.brotherQlRaster, true);
     assert.equal(health.json.capabilities.brotherRollStatus, true);
 
-    // 2. POST /print-silent forwards pageSizeMicrons and clamped copies
+    // 2. POST /print-silent forwards pageSizeMicrons, copies, and optional landscape
     const silent62x48 = await requestJson(started.port, {
       method: 'POST',
       path: '/print-silent',
@@ -310,6 +311,23 @@ test('Local print bridge serves enhanced /print-silent options, GET /brother-rol
         copies: 2,
       },
     });
+
+    const silentLandscape = await requestJson(started.port, {
+      method: 'POST',
+      path: '/print-silent',
+      headers: { Origin: trustedOrigin },
+      body: {
+        html: '<html><body>CR80 Badge</body></html>',
+        deviceName: 'Evolis_Primacy',
+        pageSizeMicrons: { width: 86000, height: 54000 },
+        copies: 1,
+        landscape: true,
+      },
+    });
+    assert.equal(silentLandscape.status, 200);
+    assert.equal(received.silent.options.landscape, true);
+    assert.equal(REQUEST_TIMEOUT_MS, 60000);
+    assert.equal(bridge.server.requestTimeout, 60000);
 
     // 3. POST /print-silent rejects invalid pageSizeMicrons with 400
     const badPageSize = await requestJson(started.port, {

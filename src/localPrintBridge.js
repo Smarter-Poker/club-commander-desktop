@@ -26,7 +26,7 @@ const brotherQlPrinter = require('./brotherQlPrinter');
 const LOCAL_BRIDGE_HOST = '127.0.0.1';
 const LOCAL_BRIDGE_PORT = 18100;
 const MAX_JSON_BODY_BYTES = 6 * 1024 * 1024; // Accommodates 4 MiB base64-encoded batch thermal raster
-const REQUEST_TIMEOUT_MS = 18000;
+const REQUEST_TIMEOUT_MS = 60000;
 const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
 function decodeStrictBase64(value) {
@@ -564,6 +564,7 @@ function createLocalPrintBridge(options = {}) {
         const result = await printSilentImpl(checked.html, checked.deviceName, {
           pageSizeMicrons: checked.pageSizeMicrons,
           copies: checked.copies,
+          ...(typeof checked.landscape === 'boolean' ? { landscape: checked.landscape } : {}),
         });
         sendJson(res, 200, result, origin);
         return;
@@ -577,6 +578,7 @@ function createLocalPrintBridge(options = {}) {
           sendJson(res, 400, {
             ok: false,
             loadedWidthMm: null,
+            loadedLengthMm: null,
             isContinuousRoll: false,
             is62mm: false,
             mediaReady: [],
@@ -648,6 +650,7 @@ module.exports = {
   LOCAL_BRIDGE_HOST,
   LOCAL_BRIDGE_PORT,
   MAX_JSON_BODY_BYTES,
+  REQUEST_TIMEOUT_MS,
   isTrustedBridgeOrigin,
   isValidLoopbackHostHeader,
   createLocalPrintBridge,
