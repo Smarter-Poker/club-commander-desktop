@@ -634,3 +634,146 @@ test('Local print bridge serves v1.1.6 POS hardening capabilities, POST /status,
     await bridge.close();
   }
 });
+
+test('Local print bridge serves v1.1.8 batch TCP 9100, disk spool, VLAN savedHosts, buzzer, and network diagnostics endpoints', async () => {
+  const { createPrintSpool } = require('../src/printSpool');
+  const received = { batch: null, discover: null, diagnostics: null };
+  let failPrints = true;
+  const spool = createPrintSpool({
+    sendRaw: async (params) => {
+      if (failPrints) return { ok: false, printed: false, error: 'Printer Offline' };
+      return { ok: true, printed: true, bytesWritten: params.bytes.length, host: params.host, port: params.port };
+    },
+  });
+
+  const bridge = createLocalPrintBridge({
+    version: '1.1.8',
+    spool,
+    discover: async (params) => {
+      received.discover = params;
+      return { ok: true, printers: [], fastPath: true };
+    },
+    printRaw: async (params) => {
+      if (failPrints) return { ok: false, printed: false, error: 'Printer Offline' };
+      return { ok: true, printed: true, bytesWritten: params.bytes.length, host: params.host, port: params.port || 9100 };
+    },
+    printRawBatch: async (params) => {
+      received.batch = params;
+      return {
+        ok: true,
+        printed: true,
+        batch: true,
+        slipCount: params.payloads.length,
+        drawerKicked: Boolean(params.openDrawerOnLast),
+        buzzerTriggered: Boolean(params.buzzer),
+        bytesWritten: params.payloads.reduce((s, b) => s + b.length, 0),
+        host: params.host,
+        port: params.port || 9100,
+      };
+    },
+    networkDiagnostics: async (params) => {
+      received.diagnostics = params;
+      return { ok: true, platform: 'win32', subnets: ['192.168.0.0/24'], udpBroadcastOk: true, firewallHint: null };
+    },
+  });
+
+  const started = await bridge.start(0);
+  const trustedOrigin = 'https://commander.smarter.poker';
+
+  try {
+    // 1. Health advertises v1.1.8 capabilities + spoolCount
+    const health = await requestJson(started.port, { path: '/health', headers: { Origin: trustedOrigin } });
+    assert.equal(health.status, 200);
+    assert.equal(health.json.version, '1.1.8');
+    assert.equal(health.json.capabilities.batchTcp9100, true);
+    assert.equal(health.json.capabilities.diskSpool, true);
+    assert.equal(health.json.capabilities.mdnsDiscovery, true);
+    assert.equal(health.json.capabilities.networkDiagnostics, true);
+    assert.equal(health.json.capabilities.httpStarStatus, true);
+    assert.equal(health.json.capabilities.buzzerSupport, true);
+
+    // 2. POST /print-raw-batch streams multiple slips in 1 request
+    const b1 = Buffer.from([0x1b, 0x2a, 0x72, 0x52, 0x01]).toString('base64');
+    const b2 = Buffer.from([0x1b, 0x2a, 0x72, 0x52, 0x02]).toString('base64');
+    const batchRes = await requestJson(started.port, {
+      method: 'POST',
+      path: '/print-raw-batch',
+      headers: { Origin: trustedOrigin },
+      body: { host: '192.168.0.80', port: 9100, payloadsBase64: [b1, b2], openDrawerOnLast: true, buzzer: true },
+    });
+    assert.equal(batchRes.status, 200);
+    assert.equal(batchRes.json.printed, true);
+    assert.equal(batchRes.json.slipCount, 2);
+    assert.equal(batchRes.json.drawerKicked, true);
+    assert.equal(batchRes.json.buzzerTriggered, true);
+    assert.equal(received.batch.payloads.length, 2);
+
+    // Bad base64 in batch rejected with 400
+    const badBatch = await requestJson(started.port, {
+      method: 'POST',
+      path: '/print-raw-batch',
+      headers: { Origin: trustedOrigin },
+      body: { host: '192.168.0.80', payloadsBase64: [b1, 'not!!base64'] },
+    });
+    assert.equal(badBatch.status, 400);
+
+    // 3. Failed /print-raw with spoolOnFailure persists to spool; GET /spool & POST /spool/retry flush on recovery
+    const failedPrint = await requestJson(started.port, {
+      method: 'POST',
+      path: '/print-raw',
+      headers: { Origin: trustedOrigin },
+      body: { host: '192.168.0.80', port: 9100, bytesBase64: b1, spoolOnFailure: true, title: 'Seat Card #9' },
+    });
+    assert.equal(failedPrint.status, 200);
+    assert.equal(failedPrint.json.printed, false);
+    assert.equal(failedPrint.json.spooled, true);
+    assert.equal(failedPrint.json.spoolCount, 1);
+
+    const spoolList = await requestJson(started.port, { path: '/spool', headers: { Origin: trustedOrigin } });
+    assert.equal(spoolList.status, 200);
+    assert.equal(spoolList.json.count, 1);
+    assert.equal(spoolList.json.items[0].title, 'Seat Card #9');
+
+    failPrints = false;
+    const retryRes = await requestJson(started.port, {
+      method: 'POST',
+      path: '/spool/retry',
+      headers: { Origin: trustedOrigin },
+      body: {},
+    });
+    assert.equal(retryRes.status, 200);
+    assert.equal(retryRes.json.succeeded, 1);
+    assert.equal(retryRes.json.remaining, 0);
+
+    // 4. POST /discover forwards savedHosts
+    const disc = await requestJson(started.port, {
+      method: 'POST',
+      path: '/discover',
+      headers: { Origin: trustedOrigin },
+      body: { fastStarOnly: true, savedHosts: ['10.20.30.40'] },
+    });
+    assert.equal(disc.status, 200);
+    assert.deepEqual(received.discover, { fastStarOnly: true, savedHosts: ['10.20.30.40'] });
+
+    // 5. POST /diagnostics/network validates host and returns diagnostics
+    const diagOk = await requestJson(started.port, {
+      method: 'POST',
+      path: '/diagnostics/network',
+      headers: { Origin: trustedOrigin },
+      body: { host: '192.168.0.80', port: 9100 },
+    });
+    assert.equal(diagOk.status, 200);
+    assert.equal(diagOk.json.ok, true);
+    assert.equal(received.diagnostics.host, '192.168.0.80');
+
+    const diagBad = await requestJson(started.port, {
+      method: 'POST',
+      path: '/diagnostics/network',
+      headers: { Origin: trustedOrigin },
+      body: { host: '8.8.8.8' },
+    });
+    assert.equal(diagBad.status, 400);
+  } finally {
+    await bridge.close();
+  }
+});

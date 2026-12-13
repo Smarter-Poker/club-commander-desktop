@@ -29,10 +29,21 @@ const DEFAULT_PRINTER_PORT = 9100;
 const MIN_PRINTER_PORT = 9100;
 const MAX_PRINTER_PORT = 9109;
 const STAR_UDP_DISCOVERY_PORT = 22222;
+const MDNS_MULTICAST_ADDR = '224.0.0.251';
+const MDNS_PORT = 5353;
 const STAR_MAC_OUIS = Object.freeze(['00:11:62', '00:1d:12']);
 const STAR_CASH_DRAWER_KICK_BYTES = Buffer.from([0x07]);
+// Star Graphic Mode / TSP100III real-time status enquiry (ESC ACK SOH).
+// Responds immediately with 9-11 byte Star ASB frame even after Star Graphic prints.
+const STAR_GRAPHIC_STATUS_REQUEST_BYTES = Buffer.from([0x1b, 0x06, 0x01]);
+// Legacy Star Line Mode ASB enquiry fallback (ESC RS a 1 ENQ).
 const STAR_ASB_STATUS_REQUEST_BYTES = Buffer.from([0x1b, 0x1e, 0x61, 0x01, 0x05]);
-const MAX_RAW_PAYLOAD_BYTES = 2 * 1024 * 1024; // 2 MiB
+// Star external peripheral buzzer pulse (ESC GS EM 11h 01h 01h 01h).
+const STAR_BUZZER_BYTES = Buffer.from([0x1b, 0x1d, 0x19, 0x11, 0x01, 0x01, 0x01]);
+const MAX_RAW_PAYLOAD_BYTES = 2 * 1024 * 1024; // 2 MiB single slip
+const MAX_BATCH_SLIPS = 20;
+const MAX_BATCH_PAYLOAD_BYTES = 4 * 1024 * 1024; // 4 MiB single-socket batch
+const MAX_SAVED_VLAN_HOSTS = 16;
 const MAX_SILENT_HTML_BYTES = 512 * 1024; // 512 KiB
 const MIN_PAGE_SIZE_MICRONS = 10000; // 10 mm
 const MAX_PAGE_SIZE_MICRONS = 500000; // 500 mm
@@ -44,10 +55,12 @@ const DEFAULT_SCAN_CONNECT_TIMEOUT_MS = 350;
 const DEFAULT_UDP_DISCOVERY_TIMEOUT_MS = 650;
 const FAST_UDP_DISCOVERY_TIMEOUT_MS = 180;
 const FAST_UDP_SETTLE_MS = 60;
+const DEFAULT_MDNS_TIMEOUT_MS = 350;
 const DEFAULT_ARP_TIMEOUT_MS = 500;
 const DEFAULT_PROBE_TIMEOUT_MS = 1500;
 const DEFAULT_STATUS_CONNECT_TIMEOUT_MS = 1500;
 const DEFAULT_STATUS_READ_TIMEOUT_MS = 700;
+const DEFAULT_HTTP_STATUS_TIMEOUT_MS = 450;
 const DEFAULT_BANNER_TIMEOUT_MS = 600;
 const DEFAULT_PRINT_TIMEOUT_MS = 8000;
 const MAX_SUBNETS_TO_SCAN = 4;
@@ -206,12 +219,25 @@ function normalizePayloadBytes(raw) {
  * Office/laser printers (HP LaserJet, Canon, Brother) are flagged
  * isThermalReceiptPrinter=false so auto-discovery never selects them over a receipt printer.
  */
+function extractBannerMetadata(text) {
+  const meta = {};
+  if (typeof text !== 'string' || !text) return meta;
+  const macMatch = text.match(
+    /(?:MAC\s*Address\s*:<\/dt>\s*<dd>\s*|MAC\s+)([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})/i
+  );
+  if (macMatch) meta.mac = macMatch[1].toUpperCase();
+  const fwMatch = text.match(/Main\s*F\/W\s*:\s*([A-Za-z0-9._-]{1,24})/i);
+  if (fwMatch) meta.firmware = fwMatch[1].trim();
+  return meta;
+}
+
 function identifyLanPrinterBanner(bannerText, host, port) {
   const text = typeof bannerText === 'string' ? bannerText : '';
   const safePort = port || DEFAULT_PRINTER_PORT;
+  const meta = extractBannerMetadata(text);
 
   if (/TSP143IIILAN/i.test(text)) {
-    return {
+    return Object.assign({
       host,
       port: safePort,
       transport: 'lan',
@@ -221,10 +247,10 @@ function identifyLanPrinterBanner(bannerText, host, port) {
       protocol: 'star-graphic',
       isStarTsp100: true,
       isThermalReceiptPrinter: true,
-    };
+    }, meta);
   }
   if (/TSP143IIIW/i.test(text)) {
-    return {
+    return Object.assign({
       host,
       port: safePort,
       transport: 'lan',
@@ -234,10 +260,10 @@ function identifyLanPrinterBanner(bannerText, host, port) {
       protocol: 'star-graphic',
       isStarTsp100: true,
       isThermalReceiptPrinter: true,
-    };
+    }, meta);
   }
   if (/TSP100III|TSP143III|TSP100\b|TSP143\b/i.test(text)) {
-    return {
+    return Object.assign({
       host,
       port: safePort,
       transport: 'lan',
@@ -247,10 +273,10 @@ function identifyLanPrinterBanner(bannerText, host, port) {
       protocol: 'star-graphic',
       isStarTsp100: true,
       isThermalReceiptPrinter: true,
-    };
+    }, meta);
   }
   if (/Star\s*Micronics|StarPRNT|Star\s*Web\s*Config|IFBD-/i.test(text)) {
-    return {
+    return Object.assign({
       host,
       port: safePort,
       transport: 'lan',
@@ -260,7 +286,7 @@ function identifyLanPrinterBanner(bannerText, host, port) {
       protocol: 'star-graphic',
       isStarTsp100: true,
       isThermalReceiptPrinter: true,
-    };
+    }, meta);
   }
   if (/TM-T88|TM-T20|TM-M30|TM-U220|EPSON/i.test(text)) {
     const modelMatch = text.match(/TM-[A-Z0-9-]+/i);
@@ -694,7 +720,7 @@ function sanitizeSystemPrinterList(rawPrinters) {
       const displayName = String(p.displayName || p.name).trim().slice(0, 200);
       const description = String(p.description || '').trim().slice(0, 200);
       const combined = `${name} ${displayName} ${description}`;
-      const isStarTsp100 = /TSP\s*100|TSP\s*143|Star\s*TSP|Star\s*Micronics/i.test(combined);
+      const isStarTsp100 = /TSP\s*100|TSP\s*143|Star\s*TSP|Star_TSP|Star\s*Micronics|StarPRNT|Star\s*PRNT|FuturePRNT/i.test(combined);
       const isKnownOffice = /Brother|Canon|HP\s|LaserJet|OfficeJet|DeskJet|NIIMBOT|AirPrint|PDF|OneNote|Fax|XPS/i.test(combined);
       const isThermalReceiptPrinter = isStarTsp100 || (
         !isKnownOffice &&
@@ -924,12 +950,96 @@ function parseStarAsbStatus(rawBuf) {
 }
 
 /**
- * Query real-time Star ASB status over TCP port 9100 without printing paper.
- * Serialized through the per-printer FIFO queue so it never collides with an
- * in-flight receipt print on single-session Star TSP100IIIW printers.
+ * Parse Star TSP100III Network Utility HTTP Device Status page (`/html/prnstas.htm`).
+ * The Star firmware prints the exact live 11-byte ASB hex dump inside:
+ *   <dt>Raw Data:</dt><dd><pre>[23 86 00 00 00 00 00 00  00 00 00 -- ...]</pre></dd>
+ * Reading it over HTTP port 80 gives full real-time ASB status (Cover Open, Paper Out,
+ * Paper Low, Cutter Error, Drawer Open, Offline) with ZERO contention on single-session
+ * TCP port 9100.
+ */
+function parseStarHttpDeviceStatus(htmlText) {
+  if (typeof htmlText !== 'string' || !htmlText) {
+    return { valid: false };
+  }
+  const rawMatch = htmlText.match(/Raw\s*Data\s*:[\s\S]{0,200}?<pre>([\s\S]*?)<\/pre>/i);
+  if (rawMatch) {
+    const tokens = rawMatch[1].match(/\b[0-9a-f]{2}\b|--/gi) || [];
+    const bytes = [];
+    for (const tok of tokens) {
+      if (tok === '--') break;
+      bytes.push(parseInt(tok, 16));
+      if (bytes.length >= 32) break;
+    }
+    if (bytes.length >= 6) {
+      const parsed = parseStarAsbStatus(Buffer.from(bytes));
+      if (parsed.valid) {
+        return Object.assign({}, parsed, { statusSource: 'http-prnstas' });
+      }
+    }
+  }
+
+  const statusBlock = htmlText.match(/<dt>\s*Status\s*:\s*<\/dt>\s*<dd>\s*<pre>([\s\S]*?)<\/pre>/i);
+  if (statusBlock && /TSP100|Star\s*Micronics|Device\s*Status/i.test(htmlText)) {
+    const text = statusBlock[1].trim();
+    if (text.length > 0) {
+      const coverOpen = /cover\s*open/i.test(text);
+      const paperOut = /(?:receipt|paper)\s*(?:empty|end|out)/i.test(text) && !/near\s*(?:empty|end)/i.test(text);
+      const paperLow = /(?:receipt|paper)\s*near\s*(?:empty|end)|paper\s*low/i.test(text);
+      const cutterError = /cutter\s*(?:error|jam)/i.test(text);
+      const offline = /offline|error/i.test(text) || coverOpen || paperOut || cutterError;
+      const drawerOpen = /drawer\s*open/i.test(text);
+      const isKnownText = /ready|offline|cover|paper|receipt|cutter|drawer/i.test(text);
+      if (isKnownText) {
+        return {
+          valid: true,
+          statusSupported: true,
+          statusSource: 'http-text',
+          online: !offline,
+          offline,
+          coverOpen,
+          paperOut,
+          paperLow,
+          cutterError,
+          drawerOpen,
+          rawHex: '',
+        };
+      }
+    }
+  }
+
+  return { valid: false };
+}
+
+async function probeStarHttpDeviceStatus(host, options) {
+  const httpPort = (options && Number.isInteger(options._httpStatusPortForTest))
+    ? options._httpStatusPortForTest
+    : 80;
+  const timeoutMs = (options && Number.isFinite(options.httpStatusTimeoutMs))
+    ? options.httpStatusTimeoutMs
+    : DEFAULT_HTTP_STATUS_TIMEOUT_MS;
+  const html = await probeHttpBanner(
+    host,
+    {
+      _httpBannerPortForTest: httpPort,
+      _httpPath: '/html/prnstas.htm',
+      bannerTimeoutMs: timeoutMs,
+    },
+    0
+  );
+  return parseStarHttpDeviceStatus(html);
+}
+
+/**
+ * Query real-time Star printer health telemetry without printing paper:
+ *  1. Zero-contention Star HTTP Device Status (`/html/prnstas.htm`) primary probe
+ *     (reads Star's live 11-byte ASB hex dump without touching single-session TCP 9100).
+ *  2. Serialized TCP port 9100 FIFO queue sending Star Graphic Mode real-time status
+ *     (`ESC ACK SOH` = `0x1b 0x06 0x01`), falling back on the same open socket to legacy
+ *     Star Line Mode (`ESC RS a 1 ENQ` = `0x1b 0x1e 0x61 0x01 0x05`).
+ *  3. Clean TCP-only fallback when a printer accepts port 9100 without ASB bytes.
  * Accepts either `(host, port, opts)` or `({ host, port }, opts)`.
  */
-function queryStarPrinterStatus(hostOrParams, portOrOptions, maybeOptions) {
+async function queryStarPrinterStatus(hostOrParams, portOrOptions, maybeOptions) {
   let rawHost;
   let rawPort;
   let options;
@@ -945,19 +1055,50 @@ function queryStarPrinterStatus(hostOrParams, portOrOptions, maybeOptions) {
 
   const host = validateHost(rawHost, options);
   if (!host) {
-    return Promise.resolve({
+    return {
       ok: false,
       online: false,
       error: 'Enter A Valid Local Network IPv4 Address (192.168.x.x, 10.x.x.x, Or 172.16-31.x.x).',
-    });
+    };
   }
   const port = normalizePrinterPort(rawPort, options);
   if (port === null) {
-    return Promise.resolve({
+    return {
       ok: false,
       online: false,
       error: 'Printer Port Must Be Between 9100 And 9109.',
-    });
+    };
+  }
+
+  // Step 1: Try zero-contention Star HTTP /html/prnstas.htm first (skipped in loopback tests
+  // unless an explicit _httpStatusPortForTest server is supplied).
+  const shouldTryHttpStatus = !(options && options._skipHttpStatusForTest) && (
+    !(options && options._allowLoopbackForTest) ||
+    Number.isInteger(options && options._httpStatusPortForTest)
+  );
+  if (shouldTryHttpStatus) {
+    try {
+      const httpParsed = await probeStarHttpDeviceStatus(host, options);
+      if (httpParsed && httpParsed.valid) {
+        return {
+          ok: true,
+          online: httpParsed.online,
+          statusSupported: true,
+          statusSource: httpParsed.statusSource || 'http-prnstas',
+          offline: httpParsed.offline,
+          coverOpen: httpParsed.coverOpen,
+          paperOut: httpParsed.paperOut,
+          paperLow: httpParsed.paperLow,
+          cutterError: httpParsed.cutterError,
+          drawerOpen: httpParsed.drawerOpen,
+          ...(httpParsed.rawHex ? { rawHex: httpParsed.rawHex } : {}),
+          host,
+          port,
+        };
+      }
+    } catch {
+      // Fall through to TCP 9100 status query.
+    }
   }
 
   const connectTimeoutMs = (options && Number.isFinite(options.connectTimeoutMs))
@@ -970,7 +1111,9 @@ function queryStarPrinterStatus(hostOrParams, portOrOptions, maybeOptions) {
   return enqueuePrinterTask(`${host}:${port}`, () => new Promise((resolve) => {
     let settled = false;
     let connected = false;
+    let sentLegacyFallback = false;
     let readTimer = null;
+    let fallbackTimer = null;
     let settleTimer = null;
     const chunks = [];
     let totalBytes = 0;
@@ -981,6 +1124,7 @@ function queryStarPrinterStatus(hostOrParams, portOrOptions, maybeOptions) {
       settled = true;
       clearTimeout(connectTimer);
       if (readTimer) clearTimeout(readTimer);
+      if (fallbackTimer) clearTimeout(fallbackTimer);
       if (settleTimer) clearTimeout(settleTimer);
       try { socket.destroy(); } catch { /* ignore */ }
       resolve(result);
@@ -994,6 +1138,7 @@ function queryStarPrinterStatus(hostOrParams, portOrOptions, maybeOptions) {
             ok: true,
             online: parsed.online,
             statusSupported: true,
+            statusSource: sentLegacyFallback ? 'tcp-star-asb' : 'tcp-esc-ack',
             offline: parsed.offline,
             coverOpen: parsed.coverOpen,
             paperOut: parsed.paperOut,
@@ -1011,6 +1156,7 @@ function queryStarPrinterStatus(hostOrParams, portOrOptions, maybeOptions) {
         ok: true,
         online: true,
         statusSupported: false,
+        statusSource: 'tcp-only',
         offline: false,
         coverOpen: false,
         paperOut: false,
@@ -1027,6 +1173,7 @@ function queryStarPrinterStatus(hostOrParams, portOrOptions, maybeOptions) {
         ok: true,
         online: false,
         statusSupported: false,
+        statusSource: 'unreachable',
         offline: true,
         coverOpen: false,
         paperOut: false,
@@ -1045,8 +1192,19 @@ function queryStarPrinterStatus(hostOrParams, portOrOptions, maybeOptions) {
       connected = true;
       clearTimeout(connectTimer);
       readTimer = setTimeout(finalizeConnected, readTimeoutMs);
+      const fallbackDelayMs = Math.max(40, Math.min(250, Math.floor(readTimeoutMs / 2)));
       try {
-        socket.write(STAR_ASB_STATUS_REQUEST_BYTES);
+        // Primary TCP probe: Star Graphic Mode real-time ASB enquiry (ESC ACK SOH).
+        socket.write(STAR_GRAPHIC_STATUS_REQUEST_BYTES);
+        fallbackTimer = setTimeout(() => {
+          if (settled || totalBytes >= 6) return;
+          sentLegacyFallback = true;
+          try {
+            socket.write(STAR_ASB_STATUS_REQUEST_BYTES);
+          } catch {
+            finalizeConnected();
+          }
+        }, fallbackDelayMs);
       } catch {
         finalizeConnected();
       }
@@ -1084,6 +1242,7 @@ function queryStarPrinterStatus(hostOrParams, portOrOptions, maybeOptions) {
         ok: true,
         online: false,
         statusSupported: false,
+        statusSource: 'unreachable',
         offline: true,
         coverOpen: false,
         paperOut: false,
@@ -1096,6 +1255,218 @@ function queryStarPrinterStatus(hostOrParams, portOrOptions, maybeOptions) {
       });
     });
   }));
+}
+
+/**
+ * Encode a DNS domain name into RFC 1035 wire labels (e.g. `_pdl-datastream._tcp.local`).
+ */
+function encodeDnsName(domain) {
+  const labels = String(domain || '').split('.').filter(Boolean);
+  const parts = [];
+  for (const label of labels) {
+    const buf = Buffer.from(label, 'utf8');
+    if (buf.length === 0 || buf.length > 63) continue;
+    parts.push(Buffer.from([buf.length]), buf);
+  }
+  parts.push(Buffer.from([0x00]));
+  return Buffer.concat(parts);
+}
+
+/**
+ * Build an RFC 6762 mDNS PTR query packet for raw LAN thermal printer services
+ * (`_pdl-datastream._tcp.local` and `_printer._tcp.local`).
+ */
+function buildMdnsPtrQuery(services) {
+  const list = Array.isArray(services) && services.length > 0
+    ? services
+    : ['_pdl-datastream._tcp.local', '_printer._tcp.local'];
+  const header = Buffer.alloc(12, 0);
+  header.writeUInt16BE(list.length, 4); // QDCOUNT
+  const questions = list.map((svc) => Buffer.concat([
+    encodeDnsName(svc),
+    Buffer.from([0x00, 0x0c, 0x00, 0x01]), // QTYPE=PTR (12), QCLASS=IN (1)
+  ]));
+  return Buffer.concat([header, ...questions]);
+}
+
+function readDnsName(buf, startOffset) {
+  const labels = [];
+  let offset = startOffset;
+  let jumped = false;
+  let nextOffset = startOffset;
+  let hops = 0;
+
+  while (offset >= 0 && offset < buf.length && hops < 16) {
+    const len = buf[offset];
+    if (len === 0) {
+      if (!jumped) nextOffset = offset + 1;
+      break;
+    }
+    if ((len & 0xc0) === 0xc0) {
+      if (offset + 1 >= buf.length) return { name: '', nextOffset: buf.length };
+      const pointer = ((len & 0x3f) << 8) | buf[offset + 1];
+      if (!jumped) nextOffset = offset + 2;
+      offset = pointer;
+      jumped = true;
+      hops += 1;
+      continue;
+    }
+    if (offset + 1 + len > buf.length) return { name: '', nextOffset: buf.length };
+    labels.push(buf.subarray(offset + 1, offset + 1 + len).toString('utf8'));
+    offset += 1 + len;
+    if (!jumped) nextOffset = offset;
+  }
+  return { name: labels.join('.'), nextOffset };
+}
+
+/**
+ * Parse an RFC 6762 mDNS response packet and extract validated RFC1918 printer
+ * hosts and service names from A (type 1), PTR (type 12), SRV (type 33), and TXT (type 16) records.
+ */
+function parseMdnsResponsePacket(buf, options) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return [];
+  const qdCount = buf.readUInt16BE(4);
+  const anCount = buf.readUInt16BE(6);
+  const nsCount = buf.readUInt16BE(8);
+  const arCount = buf.readUInt16BE(10);
+  const totalRr = Math.min(64, anCount + nsCount + arCount);
+  if (totalRr === 0) return [];
+
+  let offset = 12;
+  for (let i = 0; i < Math.min(16, qdCount) && offset < buf.length; i += 1) {
+    const q = readDnsName(buf, offset);
+    offset = q.nextOffset + 4; // QTYPE + QCLASS
+  }
+
+  const aRecords = new Map(); // hostname -> ipv4
+  const serviceHints = []; // { name, target, port, txt }
+
+  for (let i = 0; i < totalRr && offset + 10 <= buf.length; i += 1) {
+    const nameRes = readDnsName(buf, offset);
+    offset = nameRes.nextOffset;
+    if (offset + 10 > buf.length) break;
+    const rrType = buf.readUInt16BE(offset);
+    const rdLength = buf.readUInt16BE(offset + 8);
+    offset += 10;
+    if (offset + rdLength > buf.length) break;
+    const rdStart = offset;
+    offset += rdLength;
+
+    if (rrType === 1 && rdLength === 4) {
+      const ip = `${buf[rdStart]}.${buf[rdStart + 1]}.${buf[rdStart + 2]}.${buf[rdStart + 3]}`;
+      const validIp = validateHost(ip, options);
+      if (validIp) {
+        aRecords.set(nameRes.name.toLowerCase(), validIp);
+      }
+    } else if (rrType === 12) {
+      const ptr = readDnsName(buf, rdStart);
+      if (ptr.name) serviceHints.push({ name: ptr.name, target: '', port: DEFAULT_PRINTER_PORT, txt: '' });
+    } else if (rrType === 33 && rdLength >= 6) {
+      const srvPort = buf.readUInt16BE(rdStart + 4);
+      const target = readDnsName(buf, rdStart + 6).name;
+      serviceHints.push({ name: nameRes.name, target: target.toLowerCase(), port: srvPort, txt: '' });
+    } else if (rrType === 16) {
+      let cursor = rdStart;
+      const kv = [];
+      while (cursor < rdStart + rdLength) {
+        const l = buf[cursor];
+        cursor += 1;
+        if (l === 0 || cursor + l > rdStart + rdLength) break;
+        kv.push(buf.subarray(cursor, cursor + l).toString('utf8'));
+        cursor += l;
+      }
+      if (kv.length > 0) {
+        serviceHints.push({ name: nameRes.name, target: '', port: DEFAULT_PRINTER_PORT, txt: kv.join(' ') });
+      }
+    }
+  }
+
+  const byHost = new Map();
+  for (const [hostname, ip] of aRecords.entries()) {
+    const matchingHints = serviceHints.filter(
+      (h) => h.target === hostname || h.name.toLowerCase().includes(hostname.replace(/\.local$/i, ''))
+    );
+    const hintBanner = [
+      hostname,
+      ...matchingHints.map((h) => h.name),
+      ...matchingHints.map((h) => h.txt),
+      ...serviceHints.map((h) => `${h.name} ${h.txt}`),
+    ].filter(Boolean).join(' ');
+    const srvMatch = matchingHints.find((h) => h.port >= MIN_PRINTER_PORT && h.port <= MAX_PRINTER_PORT);
+    byHost.set(ip, {
+      host: ip,
+      port: srvMatch ? srvMatch.port : DEFAULT_PRINTER_PORT,
+      banner: hintBanner,
+    });
+  }
+  return [...byHost.values()];
+}
+
+/**
+ * Send a bounded RFC 6762 mDNS/Bonjour multicast PTR query (`224.0.0.251:5353`)
+ * for `_pdl-datastream._tcp.local` and `_printer._tcp.local` to discover
+ * Bonjour-advertising Star / thermal network printers rapidly.
+ */
+function discoverMdnsPrinters(options) {
+  const mdnsPort = (options && Number.isInteger(options._mdnsPortForTest))
+    ? options._mdnsPortForTest
+    : MDNS_PORT;
+  const mdnsTarget = (options && typeof options._mdnsTargetForTest === 'string')
+    ? options._mdnsTargetForTest
+    : MDNS_MULTICAST_ADDR;
+  const timeoutMs = (options && Number.isFinite(options.mdnsTimeoutMs))
+    ? options.mdnsTimeoutMs
+    : DEFAULT_MDNS_TIMEOUT_MS;
+
+  return new Promise((resolve) => {
+    const foundByIp = new Map();
+    let settled = false;
+    let sock = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (sock) {
+        try { sock.close(); } catch { /* ignore */ }
+      }
+      resolve(foundByIp);
+    };
+
+    try {
+      sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    } catch {
+      finish();
+      return;
+    }
+
+    const timer = setTimeout(finish, timeoutMs);
+    sock.on('error', () => finish());
+    sock.on('message', (msg, rinfo) => {
+      const records = parseMdnsResponsePacket(msg, options);
+      for (const rec of records) {
+        foundByIp.set(rec.host, rec.banner);
+      }
+      if (records.length === 0) {
+        const senderIp = validateHost(rinfo && rinfo.address, options);
+        if (senderIp) {
+          const ascii = msg.toString('ascii').replace(/[^\x20-\x7e]+/g, ' ').trim();
+          if (/pdl-datastream|TSP\s*100|TSP\s*143|Star\s*Micronics/i.test(ascii)) {
+            foundByIp.set(senderIp, ascii);
+          }
+        }
+      }
+    });
+
+    sock.bind(0, () => {
+      try { sock.setMulticastTTL(2); } catch { /* ignore */ }
+      const pkt = buildMdnsPtrQuery();
+      try {
+        sock.send(pkt, mdnsPort, mdnsTarget);
+      } catch {
+        finish();
+      }
+    });
+  });
 }
 
 function sortDiscoveredPrinters(printers) {
@@ -1166,15 +1537,30 @@ async function discoverLanPrinters(options) {
     }
   }
 
-  // Phase 1 (fast-path): Star UDP 22222 discovery + local ARP Star OUI lookup.
+  // Phase 1 (fast-path): Star UDP 22222 discovery + local ARP Star OUI lookup +
+  // mDNS/Bonjour printer discovery + explicit enterprise multi-VLAN savedHosts.
   const runUdp = !(options && options._skipUdpForTest);
   const runArp = !(options && options._skipArpForTest) && (
     !(options && Array.isArray(options._explicitHostsForTest)) ||
     typeof (options && options._arpOutputForTest) === 'string'
   );
-  const [udpStarMap, arpStarEntries] = await Promise.all([
+  const runMdns = !(options && options._skipMdnsForTest) && (
+    !(options && Array.isArray(options._explicitHostsForTest)) ||
+    Number.isInteger(options && options._mdnsPortForTest)
+  );
+  const savedVlanHosts = Array.isArray(options && options.savedHosts)
+    ? [...new Set(
+        options.savedHosts
+          .slice(0, MAX_SAVED_VLAN_HOSTS)
+          .map((h) => validateHost(h, options))
+          .filter(Boolean)
+      )]
+    : [];
+
+  const [udpStarMap, arpStarEntries, mdnsPrinterMap] = await Promise.all([
     runUdp ? discoverStarUdpPrinters(broadcastTargets, options) : Promise.resolve(new Map()),
     runArp ? discoverStarHostsFromArp(options) : Promise.resolve([]),
+    runMdns ? discoverMdnsPrinters(options) : Promise.resolve(new Map()),
   ]);
 
   const arpStarMap = new Map();
@@ -1187,13 +1573,20 @@ async function discoverLanPrinters(options) {
     reachableIpSet.add(udpIp);
   }
 
-  // Verify ARP-only Star candidates are actually reachable on TCP 9100 (filters stale ARP entries).
-  const arpOnlyIps = [...arpStarMap.keys()].filter((ip) => !reachableIpSet.has(ip));
-  if (arpOnlyIps.length > 0) {
-    const arpConnectTimeout = fastStarOnly ? Math.min(connectTimeoutMs, 200) : connectTimeoutMs;
+  // Verify ARP, mDNS, and cross-VLAN savedHosts candidates on TCP 9100 in parallel.
+  const directCandidates = [
+    ...new Set([
+      ...arpStarMap.keys(),
+      ...mdnsPrinterMap.keys(),
+      ...savedVlanHosts,
+    ]),
+  ].filter((ip) => !reachableIpSet.has(ip));
+
+  if (directCandidates.length > 0) {
+    const directConnectTimeout = fastStarOnly ? Math.min(connectTimeoutMs, 250) : connectTimeoutMs;
     await Promise.all(
-      arpOnlyIps.map(async (ip) => {
-        const open = await testTcpPort(ip, port, arpConnectTimeout);
+      directCandidates.map(async (ip) => {
+        const open = await testTcpPort(ip, port, directConnectTimeout);
         if (open) reachableIpSet.add(ip);
       })
     );
@@ -1202,9 +1595,10 @@ async function discoverLanPrinters(options) {
   const identifyHost = async (ip, bannerOptions) => {
     const httpBanner = await probeHttpBanner(ip, bannerOptions);
     const udpBanner = udpStarMap.get(ip) || '';
+    const mdnsBanner = mdnsPrinterMap.get(ip) || '';
     const arpMac = arpStarMap.get(ip) || '';
     const arpHint = arpMac ? `Star Micronics MAC ${arpMac}` : '';
-    const combinedBanner = [udpBanner, arpHint, httpBanner].filter(Boolean).join('\n');
+    const combinedBanner = [udpBanner, mdnsBanner, arpHint, httpBanner].filter(Boolean).join('\n');
     return identifyLanPrinterBanner(combinedBanner, ip, port);
   };
 
@@ -1286,16 +1680,21 @@ function sendRawToLanPrinter(params, options) {
     });
   }
   const openDrawer = Boolean(params && params.openDrawer === true);
+  const buzzer = Boolean(params && params.buzzer === true);
+  const extraParts = [];
+  if (buzzer) extraParts.push(STAR_BUZZER_BYTES);
+  if (openDrawer) extraParts.push(STAR_CASH_DRAWER_KICK_BYTES);
+  const extraLen = extraParts.reduce((sum, buf) => sum + buf.length, 0);
   let payload = basePayload;
-  if (openDrawer) {
-    if (basePayload.length + STAR_CASH_DRAWER_KICK_BYTES.length > MAX_RAW_PAYLOAD_BYTES) {
+  if (extraLen > 0) {
+    if (basePayload.length + extraLen > MAX_RAW_PAYLOAD_BYTES) {
       return Promise.resolve({
         ok: false,
         printed: false,
         error: 'Invalid Or Oversized Print Payload.',
       });
     }
-    payload = Buffer.concat([basePayload, STAR_CASH_DRAWER_KICK_BYTES]);
+    payload = Buffer.concat([basePayload, ...extraParts]);
   }
 
   const timeoutMs = (options && Number.isFinite(options.timeoutMs))
@@ -1327,6 +1726,7 @@ function sendRawToLanPrinter(params, options) {
       ok: true,
       printed: true,
       ...(openDrawer ? { drawerKicked: true } : {}),
+      ...(buzzer ? { buzzerTriggered: true } : {}),
       bytesWritten: payload.length,
       host,
       port,
@@ -1379,6 +1779,266 @@ function sendRawToLanPrinter(params, options) {
       }, true);
     });
   }));
+}
+
+/**
+ * Stream a multi-slip batch (up to 20 slips, 4 MiB max total) over ONE single
+ * FIFO-queued TCP port-9100 socket so table breaks and dual-copy receipts avoid
+ * N-1 TCP handshakes on single-session (`9100 Multi Session: DISABLE`) Star printers.
+ */
+function sendRawBatchToLanPrinter(params, options) {
+  const host = validateHost(params && params.host, options);
+  if (!host) {
+    return Promise.resolve({
+      ok: false,
+      printed: false,
+      error: 'Invalid Local Network Printer Address.',
+    });
+  }
+  const port = normalizePrinterPort(params && params.port, options);
+  if (port === null) {
+    return Promise.resolve({
+      ok: false,
+      printed: false,
+      error: 'Invalid Printer Port (Allowed: 9100-9109).',
+    });
+  }
+  const rawPayloads = params && params.payloads;
+  if (!Array.isArray(rawPayloads) || rawPayloads.length === 0 || rawPayloads.length > MAX_BATCH_SLIPS) {
+    return Promise.resolve({
+      ok: false,
+      printed: false,
+      error: `Batch Print Requires Between 1 And ${MAX_BATCH_SLIPS} Slips.`,
+    });
+  }
+
+  const buffers = [];
+  let totalBytes = 0;
+  for (let i = 0; i < rawPayloads.length; i += 1) {
+    const buf = normalizePayloadBytes(rawPayloads[i]);
+    if (!buf) {
+      return Promise.resolve({
+        ok: false,
+        printed: false,
+        error: `Invalid Batch Print Payload At Index ${i}.`,
+      });
+    }
+    totalBytes += buf.length;
+    buffers.push(buf);
+  }
+
+  const openDrawerOnLast = Boolean(params && params.openDrawerOnLast === true);
+  const buzzer = Boolean(params && params.buzzer === true);
+  if (buzzer) {
+    buffers.push(STAR_BUZZER_BYTES);
+    totalBytes += STAR_BUZZER_BYTES.length;
+  }
+  if (openDrawerOnLast) {
+    buffers.push(STAR_CASH_DRAWER_KICK_BYTES);
+    totalBytes += STAR_CASH_DRAWER_KICK_BYTES.length;
+  }
+  if (totalBytes > MAX_BATCH_PAYLOAD_BYTES) {
+    return Promise.resolve({
+      ok: false,
+      printed: false,
+      error: 'Batch Print Payload Exceeds 4 MB Limit.',
+    });
+  }
+
+  const combined = Buffer.concat(buffers, totalBytes);
+  const timeoutMs = (options && Number.isFinite(options.timeoutMs))
+    ? options.timeoutMs
+    : Math.max(DEFAULT_PRINT_TIMEOUT_MS, 12000);
+  const closeGraceMs = (options && Number.isFinite(options.closeGraceMs))
+    ? options.closeGraceMs
+    : 450;
+
+  return enqueuePrinterTask(`${host}:${port}`, () => new Promise((resolve) => {
+    let settled = false;
+    let connected = false;
+    let writeFinished = false;
+    let graceTimer = null;
+    const socket = net.createConnection({ host, port });
+
+    const done = (result, destroySocket) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      if (graceTimer) clearTimeout(graceTimer);
+      if (destroySocket) {
+        try { socket.destroy(); } catch { /* ignore */ }
+      }
+      resolve(result);
+    };
+
+    const buildSuccess = () => ({
+      ok: true,
+      printed: true,
+      batch: true,
+      slipCount: rawPayloads.length,
+      ...(openDrawerOnLast ? { drawerKicked: true } : {}),
+      ...(buzzer ? { buzzerTriggered: true } : {}),
+      bytesWritten: combined.length,
+      host,
+      port,
+    });
+
+    const hardTimer = setTimeout(() => {
+      done({
+        ok: false,
+        printed: false,
+        error: connected
+          ? `Printer At ${host}:${port} Timed Out While Receiving Batch.`
+          : `Could Not Connect To Printer At ${host}:${port}.`,
+      }, true);
+    }, timeoutMs);
+
+    socket.setNoDelay(true);
+    socket.resume();
+
+    socket.once('connect', () => {
+      connected = true;
+      socket.end(combined);
+    });
+
+    socket.once('finish', () => {
+      writeFinished = true;
+      graceTimer = setTimeout(() => {
+        try { socket.unref(); } catch { /* ignore */ }
+        done(buildSuccess(), false);
+      }, closeGraceMs);
+    });
+
+    socket.once('close', () => {
+      if (writeFinished) done(buildSuccess(), false);
+    });
+
+    socket.once('error', (err) => {
+      if (writeFinished) {
+        done(buildSuccess(), false);
+        return;
+      }
+      done({
+        ok: false,
+        printed: false,
+        error: `Batch LAN Print Failed (${host}:${port}): ${(err && err.code) || (err && err.message) || 'Connection Error'}`,
+      }, true);
+    });
+  }));
+}
+
+/**
+ * Run local-network & firewall diagnostics for Windows Cage PCs and macOS/Linux
+ * workstations: checks active RFC1918 subnets, UDP 22222 broadcast bind/send
+ * capability, and optional target TCP 9100 latency + Star HTTP /html/prnstas.htm health.
+ */
+async function runLanNetworkDiagnostics(params, options) {
+  const safeParams = params && typeof params === 'object' ? params : {};
+  const platform = (options && typeof options._platformForTest === 'string')
+    ? options._platformForTest
+    : process.platform;
+  const subnets = localLanSubnets(options && options.interfaces);
+
+  let host = null;
+  let port = DEFAULT_PRINTER_PORT;
+  if (safeParams.host !== undefined && safeParams.host !== null && String(safeParams.host).trim() !== '') {
+    host = validateHost(safeParams.host, options);
+    if (!host) {
+      return {
+        ok: false,
+        error: 'Enter A Valid Local Network IPv4 Address (192.168.x.x, 10.x.x.x, Or 172.16-31.x.x).',
+      };
+    }
+    port = normalizePrinterPort(safeParams.port, options);
+    if (port === null) {
+      return {
+        ok: false,
+        error: 'Printer Port Must Be Between 9100 And 9109.',
+      };
+    }
+  }
+
+  // Test local UDP broadcast socket bind/send capability (surfaces Windows Defender / macOS blocks).
+  const udpCheck = await new Promise((resolve) => {
+    let sock = null;
+    try {
+      sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    } catch (err) {
+      resolve({ ok: false, error: (err && err.code) || (err && err.message) || 'UDP_CREATE_FAILED' });
+      return;
+    }
+    let done = false;
+    const finish = (res) => {
+      if (done) return;
+      done = true;
+      try { sock.close(); } catch { /* ignore */ }
+      resolve(res);
+    };
+    sock.once('error', (err) => finish({ ok: false, error: (err && err.code) || (err && err.message) || 'UDP_ERROR' }));
+    sock.bind(0, () => {
+      try {
+        sock.setBroadcast(true);
+        const pkt = Buffer.alloc(28, 0);
+        pkt.write('STR_BCAST', 0, 'ascii');
+        const target = (options && options._allowLoopbackForTest) ? '127.0.0.1' : '255.255.255.255';
+        const udpPort = (options && Number.isInteger(options._udpPortForTest)) ? options._udpPortForTest : STAR_UDP_DISCOVERY_PORT;
+        sock.send(pkt, udpPort, target, (sendErr) => {
+          if (sendErr) {
+            finish({ ok: false, error: sendErr.code || sendErr.message || 'UDP_SEND_BLOCKED' });
+          } else {
+            finish({ ok: true, error: null });
+          }
+        });
+      } catch (err) {
+        finish({ ok: false, error: (err && err.code) || (err && err.message) || 'UDP_SEND_FAILED' });
+      }
+    });
+  });
+
+  let targetCheck = null;
+  if (host) {
+    const tcpStart = Date.now();
+    const tcpReachable = await testTcpPort(host, port, 1200);
+    const tcpLatencyMs = Date.now() - tcpStart;
+    const status = tcpReachable
+      ? await queryStarPrinterStatus({ host, port }, options).catch(() => null)
+      : null;
+    targetCheck = {
+      host,
+      port,
+      tcpReachable,
+      tcpLatencyMs,
+      statusSupported: Boolean(status && status.statusSupported),
+      statusSource: (status && status.statusSource) || (tcpReachable ? 'tcp-only' : 'unreachable'),
+      online: Boolean(status && status.online),
+      coverOpen: Boolean(status && status.coverOpen),
+      paperOut: Boolean(status && status.paperOut),
+      paperLow: Boolean(status && status.paperLow),
+      cutterError: Boolean(status && status.cutterError),
+    };
+  }
+
+  let firewallHint = null;
+  const blocked = !udpCheck.ok || (targetCheck && !targetCheck.tcpReachable);
+  if (blocked) {
+    if (platform === 'win32') {
+      firewallHint = 'Windows Defender Firewall May Be Blocking Local LAN Discovery (UDP 22222) Or Raw TCP 9100. Allow Club Commander On Private Networks In Windows Security -> Firewall & Network Protection.';
+    } else if (platform === 'darwin') {
+      firewallHint = 'macOS Local Network Privacy May Be Blocking Printer Access. Enable Club Commander In System Settings -> Privacy & Security -> Local Network.';
+    } else {
+      firewallHint = 'Local Firewall Or VLAN Isolation May Be Blocking UDP 22222 Or TCP 9100. Confirm Workstation And Star Printer Are Routable On Port 9100.';
+    }
+  }
+
+  return {
+    ok: true,
+    platform,
+    subnets: subnets.map((s) => `${s.prefix}.0/24`),
+    udpBroadcastOk: udpCheck.ok,
+    udpError: udpCheck.error,
+    target: targetCheck,
+    firewallHint,
+  };
 }
 
 /**
@@ -1444,10 +2104,17 @@ module.exports = {
   MIN_PRINTER_PORT,
   MAX_PRINTER_PORT,
   STAR_UDP_DISCOVERY_PORT,
+  MDNS_MULTICAST_ADDR,
+  MDNS_PORT,
   STAR_MAC_OUIS,
   STAR_CASH_DRAWER_KICK_BYTES,
+  STAR_GRAPHIC_STATUS_REQUEST_BYTES,
   STAR_ASB_STATUS_REQUEST_BYTES,
+  STAR_BUZZER_BYTES,
   MAX_RAW_PAYLOAD_BYTES,
+  MAX_BATCH_SLIPS,
+  MAX_BATCH_PAYLOAD_BYTES,
+  MAX_SAVED_VLAN_HOSTS,
   MAX_SILENT_HTML_BYTES,
   MIN_PAGE_SIZE_MICRONS,
   MAX_PAGE_SIZE_MICRONS,
@@ -1463,18 +2130,26 @@ module.exports = {
   normalizePayloadBytes,
   normalizeSilentCopies,
   normalizePageSizeMicrons,
+  extractBannerMetadata,
   identifyLanPrinterBanner,
   sanitizeSystemPrinterList,
   validateSilentPrintPayload,
   buildSilentPrintOptions,
   localLanSubnets,
   discoverStarUdpPrinters,
+  buildMdnsPtrQuery,
+  parseMdnsResponsePacket,
+  discoverMdnsPrinters,
   parseArpStarHosts,
   discoverStarHostsFromArp,
   parseStarAsbStatus,
+  parseStarHttpDeviceStatus,
+  probeStarHttpDeviceStatus,
   queryStarPrinterStatus,
   probeLanPrinter,
   discoverLanPrinters,
   sendRawToLanPrinter,
+  sendRawBatchToLanPrinter,
+  runLanNetworkDiagnostics,
   kickCashDrawer,
 };

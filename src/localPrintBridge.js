@@ -25,8 +25,19 @@ const brotherQlPrinter = require('./brotherQlPrinter');
 
 const LOCAL_BRIDGE_HOST = '127.0.0.1';
 const LOCAL_BRIDGE_PORT = 18100;
-const MAX_JSON_BODY_BYTES = 3 * 1024 * 1024; // Accommodates 2 MB base64-encoded thermal raster
+const MAX_JSON_BODY_BYTES = 6 * 1024 * 1024; // Accommodates 4 MiB base64-encoded batch thermal raster
 const REQUEST_TIMEOUT_MS = 60000;
+const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+function decodeStrictBase64(value) {
+  if (typeof value !== 'string' || value.length === 0) return null;
+  const compact = value.replace(/\s+/g, '');
+  if (compact.length === 0 || compact.length % 4 !== 0 || !STRICT_BASE64_RE.test(compact)) {
+    return null;
+  }
+  const buf = Buffer.from(compact, 'base64');
+  return buf.length > 0 ? buf : null;
+}
 
 function isTrustedBridgeOrigin(origin) {
   if (typeof origin !== 'string' || origin.length === 0) return false;
@@ -125,12 +136,22 @@ function createLocalPrintBridge(options = {}) {
   const printRawImpl = typeof options.printRaw === 'function'
     ? options.printRaw
     : (params) => lanPrinter.sendRawToLanPrinter(params);
+  const printRawBatchImpl = typeof options.printRawBatch === 'function'
+    ? options.printRawBatch
+    : (params) => lanPrinter.sendRawBatchToLanPrinter(params);
   const statusImpl = typeof options.status === 'function'
     ? options.status
     : (params) => lanPrinter.queryStarPrinterStatus(params);
   const kickDrawerImpl = typeof options.kickDrawer === 'function'
     ? options.kickDrawer
     : (params) => lanPrinter.kickCashDrawer(params);
+  const networkDiagnosticsImpl = typeof options.networkDiagnostics === 'function'
+    ? options.networkDiagnostics
+    : (params) => lanPrinter.runLanNetworkDiagnostics(params);
+  const spool = options.spool && typeof options.spool === 'object' ? options.spool : null;
+  const getLastPrinter = typeof options.getLastPrinter === 'function' ? options.getLastPrinter : () => null;
+  const getUpdateStatus = typeof options.getUpdateStatus === 'function' ? options.getUpdateStatus : () => 'idle';
+  const onPrinterActivity = typeof options.onPrinterActivity === 'function' ? options.onPrinterActivity : null;
   const listSystemPrintersImpl = typeof options.listSystemPrinters === 'function'
     ? options.listSystemPrinters
     : async () => ({ ok: true, printers: [] });
@@ -209,17 +230,27 @@ function createLocalPrintBridge(options = {}) {
           ok: true,
           service: 'club-commander-print-bridge',
           version,
+          platform: process.platform,
+          spoolCount: spool ? spool.count() : 0,
+          lastPrinter: getLastPrinter(),
+          updateStatus: getUpdateStatus(),
           capabilities: {
             lanDiscovery: true,
             rawTcp9100: true,
+            batchTcp9100: true,
             silentOsPrint: true,
             silentPrintPageSize: true,
             brotherQlRaster: true,
             brotherRollStatus: true,
             starStatus: true,
+            httpStarStatus: true,
             cashDrawerKick: true,
+            buzzerSupport: true,
             fifoQueue: true,
             trayPersistence: true,
+            diskSpool: Boolean(spool),
+            mdnsDiscovery: true,
+            networkDiagnostics: true,
           },
         }, origin);
         return;
@@ -243,14 +274,22 @@ function createLocalPrintBridge(options = {}) {
         const extraSubnets = Array.isArray(body.extraSubnets)
           ? body.extraSubnets.slice(0, 4).filter((s) => typeof s === 'string')
           : undefined;
+        const savedHosts = Array.isArray(body.savedHosts)
+          ? body.savedHosts.slice(0, lanPrinter.MAX_SAVED_VLAN_HOSTS).filter((s) => typeof s === 'string')
+          : undefined;
         const fastStarOnly = body.fastStarOnly === true;
-        const discoverParams = (extraSubnets || fastStarOnly)
+        const discoverParams = (extraSubnets || savedHosts || fastStarOnly)
           ? {
               ...(extraSubnets ? { extraSubnets } : {}),
+              ...(savedHosts ? { savedHosts } : {}),
               ...(fastStarOnly ? { fastStarOnly: true } : {}),
             }
           : undefined;
         const result = await discoverImpl(discoverParams);
+        if (onPrinterActivity && result && Array.isArray(result.printers)) {
+          const star = result.printers.find((p) => p && p.isStarTsp100) || result.printers.find((p) => p && p.isThermalReceiptPrinter);
+          if (star) onPrinterActivity({ type: 'discover', host: star.host, port: star.port, name: star.name, online: true });
+        }
         sendJson(res, 200, result, origin);
         return;
       }
@@ -261,6 +300,9 @@ function createLocalPrintBridge(options = {}) {
           host: body.host,
           port: body.port,
         });
+        if (onPrinterActivity && result && result.reachable && result.printer) {
+          onPrinterActivity({ type: 'probe', host: result.printer.host, port: result.printer.port, name: result.printer.name, online: true });
+        }
         sendJson(res, 200, result, origin);
         return;
       }
@@ -286,6 +328,9 @@ function createLocalPrintBridge(options = {}) {
           return;
         }
         const result = await statusImpl({ host, port });
+        if (onPrinterActivity && result) {
+          onPrinterActivity(Object.assign({ type: 'status', host, port }, result));
+        }
         sendJson(res, 200, result, origin);
         return;
       }
@@ -319,12 +364,11 @@ function createLocalPrintBridge(options = {}) {
         const body = await readJsonBody(req);
         let bytes = null;
         if (typeof body.bytesBase64 === 'string' && body.bytesBase64.length > 0) {
-          const compactB64 = body.bytesBase64.replace(/\s+/g, '');
-          if (compactB64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(compactB64)) {
+          bytes = decodeStrictBase64(body.bytesBase64);
+          if (!bytes) {
             sendJson(res, 400, { ok: false, printed: false, error: 'Invalid Base64 Print Payload.' }, origin);
             return;
           }
-          bytes = Buffer.from(compactB64, 'base64');
         } else if (Array.isArray(body.bytes)) {
           if (body.bytes.length === 0) {
             sendJson(res, 400, { ok: false, printed: false, error: 'Print Payload Is Empty.' }, origin);
@@ -345,9 +389,10 @@ function createLocalPrintBridge(options = {}) {
           return;
         }
         const openDrawer = body.openDrawer === true;
-        const maxUserBytes = openDrawer
-          ? lanPrinter.MAX_RAW_PAYLOAD_BYTES - lanPrinter.STAR_CASH_DRAWER_KICK_BYTES.length
-          : lanPrinter.MAX_RAW_PAYLOAD_BYTES;
+        const buzzer = body.buzzer === true;
+        const extraLen = (openDrawer ? lanPrinter.STAR_CASH_DRAWER_KICK_BYTES.length : 0)
+          + (buzzer ? lanPrinter.STAR_BUZZER_BYTES.length : 0);
+        const maxUserBytes = lanPrinter.MAX_RAW_PAYLOAD_BYTES - extraLen;
         if (bytes.length > maxUserBytes) {
           sendJson(res, 413, { ok: false, printed: false, error: 'Print Payload Exceeds 2 MB Limit.' }, origin);
           return;
@@ -357,7 +402,154 @@ function createLocalPrintBridge(options = {}) {
           port: body.port,
           bytes,
           ...(openDrawer ? { openDrawer: true } : {}),
+          ...(buzzer ? { buzzer: true } : {}),
         });
+        let enriched = result;
+        if (result && result.ok && result.printed) {
+          if (onPrinterActivity) {
+            onPrinterActivity({ type: 'print', host: result.host || body.host, port: result.port || body.port || 9100, online: true });
+          }
+        } else if (spool && body.spoolOnFailure === true) {
+          const spooled = spool.enqueue({
+            host: body.host,
+            port: body.port,
+            bytes,
+            title: body.title,
+            openDrawer,
+            buzzer,
+            error: (result && result.error) || 'LAN Print Failed',
+          });
+          if (spooled && spooled.ok) {
+            enriched = Object.assign({}, result, { spooled: true, spoolId: spooled.entry.id, spoolCount: spooled.count });
+            if (onPrinterActivity) onPrinterActivity({ type: 'spool', host: body.host, port: body.port || 9100, online: false });
+          }
+        }
+        sendJson(res, 200, enriched, origin);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/print-raw-batch') {
+        const body = await readJsonBody(req);
+        const rawList = body.payloadsBase64;
+        if (!Array.isArray(rawList) || rawList.length === 0 || rawList.length > lanPrinter.MAX_BATCH_SLIPS) {
+          sendJson(res, 400, {
+            ok: false,
+            printed: false,
+            error: `Batch Print Requires Between 1 And ${lanPrinter.MAX_BATCH_SLIPS} Base64 Slips.`,
+          }, origin);
+          return;
+        }
+        const payloads = [];
+        let totalLen = 0;
+        for (let i = 0; i < rawList.length; i += 1) {
+          const decoded = decodeStrictBase64(rawList[i]);
+          if (!decoded) {
+            sendJson(res, 400, {
+              ok: false,
+              printed: false,
+              error: `Invalid Base64 Print Payload At Index ${i}.`,
+            }, origin);
+            return;
+          }
+          totalLen += decoded.length;
+          payloads.push(decoded);
+        }
+        const openDrawerOnLast = body.openDrawerOnLast === true;
+        const buzzer = body.buzzer === true;
+        const extraLen = (openDrawerOnLast ? lanPrinter.STAR_CASH_DRAWER_KICK_BYTES.length : 0)
+          + (buzzer ? lanPrinter.STAR_BUZZER_BYTES.length : 0);
+        if (totalLen + extraLen > lanPrinter.MAX_BATCH_PAYLOAD_BYTES) {
+          sendJson(res, 413, { ok: false, printed: false, error: 'Batch Print Payload Exceeds 4 MB Limit.' }, origin);
+          return;
+        }
+        const result = await printRawBatchImpl({
+          host: body.host,
+          port: body.port,
+          payloads,
+          ...(openDrawerOnLast ? { openDrawerOnLast: true } : {}),
+          ...(buzzer ? { buzzer: true } : {}),
+        });
+        let enriched = result;
+        if (result && result.ok && result.printed) {
+          if (onPrinterActivity) {
+            onPrinterActivity({ type: 'print', host: result.host || body.host, port: result.port || body.port || 9100, online: true });
+          }
+        } else if (spool && body.spoolOnFailure === true) {
+          const combined = Buffer.concat(payloads, totalLen);
+          const spooled = spool.enqueue({
+            host: body.host,
+            port: body.port,
+            bytes: combined,
+            title: body.title || `Batch (${payloads.length} Slips)`,
+            openDrawer: openDrawerOnLast,
+            buzzer,
+            error: (result && result.error) || 'Batch LAN Print Failed',
+          });
+          if (spooled && spooled.ok) {
+            enriched = Object.assign({}, result, { spooled: true, spoolId: spooled.entry.id, spoolCount: spooled.count });
+            if (onPrinterActivity) onPrinterActivity({ type: 'spool', host: body.host, port: body.port || 9100, online: false });
+          }
+        }
+        sendJson(res, 200, enriched, origin);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/spool') {
+        const items = spool ? spool.list() : [];
+        sendJson(res, 200, { ok: true, count: items.length, items }, origin);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/spool/retry') {
+        const body = await readJsonBody(req);
+        if (!spool) {
+          sendJson(res, 200, { ok: true, retried: 0, succeeded: 0, failed: 0, remaining: 0, results: [] }, origin);
+          return;
+        }
+        const result = await spool.retry(body.id);
+        if (onPrinterActivity) onPrinterActivity({ type: 'spool-retry', remaining: result.remaining });
+        sendJson(res, 200, result, origin);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/spool/dismiss') {
+        const body = await readJsonBody(req);
+        if (!spool) {
+          sendJson(res, 200, { ok: true, removed: 0, remaining: 0 }, origin);
+          return;
+        }
+        const result = spool.dismiss(body.id);
+        if (!result.ok) {
+          sendJson(res, 400, result, origin);
+          return;
+        }
+        if (onPrinterActivity) onPrinterActivity({ type: 'spool-dismiss', remaining: result.remaining });
+        sendJson(res, 200, result, origin);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/diagnostics/network') {
+        const body = await readJsonBody(req);
+        if (body.host !== undefined && body.host !== null && String(body.host).trim() !== '') {
+          const validHost = lanPrinter.validateHost(body.host);
+          if (!validHost) {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'Enter A Valid Local Network IPv4 Address (192.168.x.x, 10.x.x.x, Or 172.16-31.x.x).',
+            }, origin);
+            return;
+          }
+          if (body.port !== undefined && body.port !== null && body.port !== '') {
+            if (lanPrinter.normalizePrinterPort(body.port) === null) {
+              sendJson(res, 400, {
+                ok: false,
+                error: 'Printer Port Must Be Between 9100 And 9109.',
+              }, origin);
+              return;
+            }
+          }
+        }
+        const result = await networkDiagnosticsImpl({ host: body.host, port: body.port });
         sendJson(res, 200, result, origin);
         return;
       }

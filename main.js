@@ -8,6 +8,7 @@ const policy = require('./src/policy');
 const lanPrinter = require('./src/lanPrinter');
 const brotherQlPrinter = require('./src/brotherQlPrinter');
 const localPrintBridge = require('./src/localPrintBridge');
+const printSpoolMod = require('./src/printSpool');
 
 // One running copy. Two instances would fight over the same profile directory
 // (and its stored sign-in); a second launch focuses the first instead.
@@ -18,7 +19,10 @@ if (!app.requestSingleInstanceLock()) {
 let mainWindow = null;
 let tray = null;
 let localBridge = null;
+let printSpool = null;
 let localBridgeStatusLabel = 'Print Bridge Starting (127.0.0.1:18100)';
+let lastPrinterState = null;
+let updateStatusState = 'idle';
 let isQuitting = false;
 let manualUpdateCheck = false;
 // Set while a local page (splash, offline, crashed) is showing, so the next
@@ -352,9 +356,53 @@ function createMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
+function getPrinterTrayStatusLine() {
+  if (!lastPrinterState || !lastPrinterState.host) {
+    return 'Star Printer: Not Checked Yet';
+  }
+  const host = lastPrinterState.host;
+  if (lastPrinterState.coverOpen) return `Star Printer Alert: Cover Open (${host})`;
+  if (lastPrinterState.paperOut) return `Star Printer Alert: Paper Out (${host})`;
+  if (lastPrinterState.cutterError) return `Star Printer Alert: Cutter Error (${host})`;
+  if (lastPrinterState.offline || lastPrinterState.online === false) return `Star Printer: Offline (${host})`;
+  if (lastPrinterState.paperLow) return `Star Printer Warning: Paper Low (${host})`;
+  return `Star Printer: Online (${host})`;
+}
+
+function recordPrinterActivity(info) {
+  if (!info || typeof info !== 'object') return;
+  if (info.host) {
+    const prev = lastPrinterState || {};
+    lastPrinterState = {
+      host: info.host,
+      port: info.port || prev.port || 9100,
+      name: info.name || prev.name || 'Star TSP100III',
+      online: typeof info.online === 'boolean' ? info.online : prev.online !== false,
+      offline: typeof info.offline === 'boolean' ? info.offline : info.online === false,
+      coverOpen: Boolean(info.coverOpen),
+      paperOut: Boolean(info.paperOut),
+      paperLow: Boolean(info.paperLow),
+      cutterError: Boolean(info.cutterError),
+      statusSupported: typeof info.statusSupported === 'boolean' ? info.statusSupported : Boolean(prev.statusSupported),
+      statusSource: info.statusSource || prev.statusSource || null,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+  updateTrayMenu();
+}
+
 function updateTrayMenu() {
   if (!tray) return;
   const showLoginToggle = canManageLoginItem();
+  const spoolCount = printSpool ? printSpool.count() : 0;
+  const printerLine = getPrinterTrayStatusLine();
+  const hasPrinterHost = Boolean(lastPrinterState && lastPrinterState.host);
+  const tooltipParts = ['Club Commander', printerLine];
+  if (spoolCount > 0) tooltipParts.push(`Spooled Jobs: ${spoolCount}`);
+  try {
+    tray.setToolTip(tooltipParts.join(' | '));
+  } catch { /* ignore */ }
+
   tray.setContextMenu(
     Menu.buildFromTemplate([
       {
@@ -373,9 +421,55 @@ function updateTrayMenu() {
         label: 'Open Print Station',
         click: () => openInApp(policy.COMMANDER_PRINT_STATION_URL),
       },
+      { type: 'separator' },
       {
         label: localBridgeStatusLabel,
         enabled: false,
+      },
+      {
+        label: printerLine,
+        enabled: false,
+      },
+      {
+        label: spoolCount > 0 ? `Spooled Print Jobs: ${spoolCount}` : 'Print Spool: Empty',
+        enabled: false,
+      },
+      { type: 'separator' },
+      {
+        label: 'Rescan Star LAN Printers',
+        click: () => {
+          lanPrinter.discoverLanPrinters({ fastStarOnly: true }).then((res) => {
+            const star = res && Array.isArray(res.printers)
+              ? (res.printers.find((p) => p && p.isStarTsp100) || res.printers.find((p) => p && p.isThermalReceiptPrinter))
+              : null;
+            if (star) {
+              recordPrinterActivity({ host: star.host, port: star.port, name: star.name, online: true });
+              lanPrinter.queryStarPrinterStatus({ host: star.host, port: star.port }).then((st) => {
+                if (st) recordPrinterActivity(Object.assign({ host: star.host, port: star.port, name: star.name }, st));
+              }).catch(() => {});
+            }
+          }).catch(() => {});
+        },
+      },
+      {
+        label: 'Kick Cash Drawer',
+        enabled: hasPrinterHost,
+        click: () => {
+          if (!lastPrinterState || !lastPrinterState.host) return;
+          lanPrinter.kickCashDrawer({ host: lastPrinterState.host, port: lastPrinterState.port || 9100 }).catch(() => {});
+        },
+      },
+      {
+        label: spoolCount > 0 ? `Retry Spooled Jobs (${spoolCount})` : 'Retry Spooled Jobs',
+        enabled: spoolCount > 0,
+        click: () => {
+          if (!printSpool) return;
+          printSpool.retry().then(() => updateTrayMenu()).catch(() => {});
+        },
+      },
+      {
+        label: 'Check For Updates',
+        click: checkForUpdatesManually,
       },
       ...(showLoginToggle
         ? [
@@ -583,34 +677,103 @@ function installLanPrinterIpc() {
     const extraSubnets = Array.isArray(safeParams.extraSubnets)
       ? safeParams.extraSubnets.slice(0, 4).filter((s) => typeof s === 'string')
       : undefined;
+    const savedHosts = Array.isArray(safeParams.savedHosts)
+      ? safeParams.savedHosts.slice(0, lanPrinter.MAX_SAVED_VLAN_HOSTS).filter((s) => typeof s === 'string')
+      : undefined;
     const fastStarOnly = safeParams.fastStarOnly === true;
-    const discoverOpts = (extraSubnets || fastStarOnly)
+    const discoverOpts = (extraSubnets || savedHosts || fastStarOnly)
       ? {
           ...(extraSubnets ? { extraSubnets } : {}),
+          ...(savedHosts ? { savedHosts } : {}),
           ...(fastStarOnly ? { fastStarOnly: true } : {}),
         }
       : undefined;
-    return lanPrinter.discoverLanPrinters(discoverOpts);
+    const result = await lanPrinter.discoverLanPrinters(discoverOpts);
+    if (result && Array.isArray(result.printers)) {
+      const star = result.printers.find((p) => p && p.isStarTsp100) || result.printers.find((p) => p && p.isThermalReceiptPrinter);
+      if (star) recordPrinterActivity({ host: star.host, port: star.port, name: star.name, online: true });
+    }
+    return result;
   });
 
   ipcMain.handle('commander:lan-printer:probe', async (event, params) => {
     assertTrustedIpcSender(event);
     const safeParams = params && typeof params === 'object' ? params : {};
-    return lanPrinter.probeLanPrinter({
+    const result = await lanPrinter.probeLanPrinter({
       host: safeParams.host,
       port: safeParams.port,
     });
+    if (result && result.reachable && result.printer) {
+      recordPrinterActivity({ host: result.printer.host, port: result.printer.port, name: result.printer.name, online: true });
+    }
+    return result;
   });
 
   ipcMain.handle('commander:lan-printer:print-raw', async (event, params) => {
     assertTrustedIpcSender(event);
     const safeParams = params && typeof params === 'object' ? params : {};
-    return lanPrinter.sendRawToLanPrinter({
+    const result = await lanPrinter.sendRawToLanPrinter({
       host: safeParams.host,
       port: safeParams.port,
       bytes: safeParams.bytes,
       openDrawer: safeParams.openDrawer === true,
+      buzzer: safeParams.buzzer === true,
     });
+    if (result && result.ok && result.printed) {
+      recordPrinterActivity({ host: result.host || safeParams.host, port: result.port || safeParams.port || 9100, online: true });
+      return result;
+    }
+    if (printSpool && safeParams.spoolOnFailure === true) {
+      const spooled = printSpool.enqueue({
+        host: safeParams.host,
+        port: safeParams.port,
+        bytes: safeParams.bytes,
+        title: safeParams.title,
+        openDrawer: safeParams.openDrawer === true,
+        buzzer: safeParams.buzzer === true,
+        error: (result && result.error) || 'LAN Print Failed',
+      });
+      if (spooled && spooled.ok) {
+        recordPrinterActivity({ host: safeParams.host, port: safeParams.port || 9100, online: false });
+        return Object.assign({}, result, { spooled: true, spoolId: spooled.entry.id, spoolCount: spooled.count });
+      }
+    }
+    return result;
+  });
+
+  ipcMain.handle('commander:lan-printer:print-raw-batch', async (event, params) => {
+    assertTrustedIpcSender(event);
+    const safeParams = params && typeof params === 'object' ? params : {};
+    const result = await lanPrinter.sendRawBatchToLanPrinter({
+      host: safeParams.host,
+      port: safeParams.port,
+      payloads: safeParams.payloads,
+      openDrawerOnLast: safeParams.openDrawerOnLast === true,
+      buzzer: safeParams.buzzer === true,
+    });
+    if (result && result.ok && result.printed) {
+      recordPrinterActivity({ host: result.host || safeParams.host, port: result.port || safeParams.port || 9100, online: true });
+      return result;
+    }
+    if (printSpool && safeParams.spoolOnFailure === true && Array.isArray(safeParams.payloads)) {
+      const bufs = safeParams.payloads.map((p) => lanPrinter.normalizePayloadBytes(p)).filter(Boolean);
+      if (bufs.length === safeParams.payloads.length && bufs.length > 0) {
+        const spooled = printSpool.enqueue({
+          host: safeParams.host,
+          port: safeParams.port,
+          bytes: Buffer.concat(bufs),
+          title: safeParams.title || `Batch (${bufs.length} Slips)`,
+          openDrawer: safeParams.openDrawerOnLast === true,
+          buzzer: safeParams.buzzer === true,
+          error: (result && result.error) || 'Batch LAN Print Failed',
+        });
+        if (spooled && spooled.ok) {
+          recordPrinterActivity({ host: safeParams.host, port: safeParams.port || 9100, online: false });
+          return Object.assign({}, result, { spooled: true, spoolId: spooled.entry.id, spoolCount: spooled.count });
+        }
+      }
+    }
+    return result;
   });
 
   ipcMain.handle('commander:lan-printer:list-system', async (event) => {
@@ -671,10 +834,14 @@ function installLanPrinterIpc() {
   ipcMain.handle('commander:lan-printer:status', async (event, params) => {
     assertTrustedIpcSender(event);
     const safeParams = params && typeof params === 'object' ? params : {};
-    return lanPrinter.queryStarPrinterStatus({
+    const result = await lanPrinter.queryStarPrinterStatus({
       host: safeParams.host,
       port: safeParams.port,
     });
+    if (result && safeParams.host) {
+      recordPrinterActivity(Object.assign({ host: safeParams.host, port: safeParams.port || 9100 }, result));
+    }
+    return result;
   });
 
   ipcMain.handle('commander:lan-printer:kick-drawer', async (event, params) => {
@@ -685,11 +852,52 @@ function installLanPrinterIpc() {
       port: safeParams.port,
     });
   });
+
+  ipcMain.handle('commander:lan-printer:spool-list', async (event) => {
+    assertTrustedIpcSender(event);
+    const items = printSpool ? printSpool.list() : [];
+    return { ok: true, count: items.length, items };
+  });
+
+  ipcMain.handle('commander:lan-printer:spool-retry', async (event, params) => {
+    assertTrustedIpcSender(event);
+    if (!printSpool) return { ok: true, retried: 0, succeeded: 0, failed: 0, remaining: 0, results: [] };
+    const safeParams = params && typeof params === 'object' ? params : {};
+    const res = await printSpool.retry(safeParams.id);
+    updateTrayMenu();
+    return res;
+  });
+
+  ipcMain.handle('commander:lan-printer:spool-dismiss', async (event, params) => {
+    assertTrustedIpcSender(event);
+    if (!printSpool) return { ok: true, removed: 0, remaining: 0 };
+    const safeParams = params && typeof params === 'object' ? params : {};
+    const res = printSpool.dismiss(safeParams.id);
+    updateTrayMenu();
+    return res;
+  });
+
+  ipcMain.handle('commander:lan-printer:network-diagnostics', async (event, params) => {
+    assertTrustedIpcSender(event);
+    const safeParams = params && typeof params === 'object' ? params : {};
+    return lanPrinter.runLanNetworkDiagnostics({
+      host: safeParams.host,
+      port: safeParams.port,
+    });
+  });
 }
 
 function installLocalPrintBridge() {
+  printSpool = printSpoolMod.createPrintSpool({
+    filePath: path.join(app.getPath('userData'), 'print-spool.json'),
+    sendRaw: (params) => lanPrinter.sendRawToLanPrinter(params),
+  });
   localBridge = localPrintBridge.createLocalPrintBridge({
     version: app.getVersion(),
+    spool: printSpool,
+    getLastPrinter: () => lastPrinterState,
+    getUpdateStatus: () => updateStatusState,
+    onPrinterActivity: (info) => recordPrinterActivity(info),
     listSystemPrinters: async () => {
       if (!mainWindow || mainWindow.isDestroyed()) {
         return { ok: true, printers: [] };
@@ -720,6 +928,7 @@ autoUpdater.autoDownload = true;
 autoUpdater.autoInstallOnAppQuit = true;
 
 autoUpdater.on('update-not-available', () => {
+  updateStatusState = 'up-to-date';
   if (!manualUpdateCheck) return;
   manualUpdateCheck = false;
   dialog.showMessageBox(dialogParent(), {
@@ -731,6 +940,7 @@ autoUpdater.on('update-not-available', () => {
 });
 
 autoUpdater.on('update-available', (info) => {
+  updateStatusState = `downloading:${info.version}`;
   if (!manualUpdateCheck) return;
   manualUpdateCheck = false;
   dialog.showMessageBox(dialogParent(), {
@@ -742,10 +952,12 @@ autoUpdater.on('update-available', (info) => {
 });
 
 autoUpdater.on('error', (err) => {
+  updateStatusState = 'error';
   console.error('Auto-update error:', err && err.message);
 });
 
 autoUpdater.on('update-downloaded', (info) => {
+  updateStatusState = `ready:${info.version}`;
   dialog
     .showMessageBox(dialogParent(), {
       type: 'info',
