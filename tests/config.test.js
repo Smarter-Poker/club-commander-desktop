@@ -133,6 +133,12 @@ test('The preload exposes facts and strictly allowlisted LAN printer IPC only: n
     'commander:lan-printer:spool-retry',
     'commander:lan-printer:spool-dismiss',
     'commander:lan-printer:network-diagnostics',
+    'commander:bluetooth-printer:discover',
+    'commander:bluetooth-printer:probe',
+    'commander:bluetooth-printer:status',
+    'commander:bluetooth-printer:print-raw',
+    'commander:bluetooth-printer:print-raw-batch',
+    'commander:bluetooth-printer:kick-drawer',
   ]);
   // Every ipcRenderer.invoke call must use a static literal channel from the allowlist above.
   assert.equal((code.match(/ipcRenderer\.invoke\(/g) || []).length, invokedChannels.length);
@@ -148,7 +154,7 @@ test('The preload exposes facts and strictly allowlisted LAN printer IPC only: n
   const guardCalls = mainJs.match(/(?<!function\s)assertTrustedIpcSender\(event\);/g) || [];
   assert.equal(guardCalls.length, handledChannels.length);
   // Test-only loopback/port overrides must never be reachable from IPC handlers.
-  assert.doesNotMatch(mainJs, /_allowLoopbackForTest|_allowAnyPortForTest|_httpBannerPortForTest|_httpStatusPortForTest|_skipHttpStatusForTest|_explicitHostsForTest|_udpPortForTest|_udpBroadcastTargetsForTest|_skipUdpForTest|_mdnsPortForTest|_mdnsTargetForTest|_skipMdnsForTest|_arpOutputForTest|_skipArpForTest|_ippPortForTest|_sendRawForTest|_platformForTest|_validateOptionsForTest/);
+  assert.doesNotMatch(mainJs, /_allowLoopbackForTest|_allowAnyPortForTest|_httpBannerPortForTest|_httpStatusPortForTest|_skipHttpStatusForTest|_explicitHostsForTest|_udpPortForTest|_udpBroadcastTargetsForTest|_skipUdpForTest|_mdnsPortForTest|_mdnsTargetForTest|_skipMdnsForTest|_arpOutputForTest|_skipArpForTest|_ippPortForTest|_sendRawForTest|_platformForTest|_validateOptionsForTest|_execFileForTest|_spawnRawForTest|_discoverForTest/);
 });
 
 test('Localhost companion print bridge is loopback-only, origin-locked, DNS-rebinding-safe, and wired in main.js', () => {
@@ -160,7 +166,7 @@ test('Localhost companion print bridge is loopback-only, origin-locked, DNS-rebi
   assert.match(bridgeJs, /Access-Control-Allow-Private-Network',\s*'true'/);
   assert.doesNotMatch(bridgeJs, /Access-Control-Allow-Origin['"],\s*['"]\*/);
   assert.doesNotMatch(bridgeJs, /0\.0\.0\.0/);
-  assert.doesNotMatch(bridgeJs, /_allowLoopbackForTest|_allowAnyPortForTest|_httpBannerPortForTest|_httpStatusPortForTest|_skipHttpStatusForTest|_explicitHostsForTest|_mdnsPortForTest|_mdnsTargetForTest|_skipMdnsForTest|_arpOutputForTest|_skipArpForTest|_ippPortForTest|_sendRawForTest|_platformForTest|_validateOptionsForTest/);
+  assert.doesNotMatch(bridgeJs, /_allowLoopbackForTest|_allowAnyPortForTest|_httpBannerPortForTest|_httpStatusPortForTest|_skipHttpStatusForTest|_explicitHostsForTest|_mdnsPortForTest|_mdnsTargetForTest|_skipMdnsForTest|_arpOutputForTest|_skipArpForTest|_ippPortForTest|_sendRawForTest|_platformForTest|_validateOptionsForTest|_execFileForTest|_spawnRawForTest|_discoverForTest/);
   assert.match(mainJs, /installLocalPrintBridge\(\);/);
   assert.match(mainJs, /localBridge\.close\(\)/);
 });
@@ -324,7 +330,7 @@ test('Every visible label is Title Case', () => {
 
 test('No emoji in source', () => {
   const emoji = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{1F000}-\u{1F2FF}]/u;
-  for (const file of ['main.js', 'preload.js', 'src/policy.js', 'src/lanPrinter.js', 'src/brotherQlPrinter.js', 'src/localPrintBridge.js', 'src/printSpool.js', 'renderer/index.html', 'electron-builder.yml']) {
+  for (const file of ['main.js', 'preload.js', 'src/policy.js', 'src/lanPrinter.js', 'src/bluetoothPrinter.js', 'src/brotherQlPrinter.js', 'src/localPrintBridge.js', 'src/printSpool.js', 'renderer/index.html', 'electron-builder.yml']) {
     assert.doesNotMatch(read(file), emoji, file);
   }
 });
@@ -353,8 +359,10 @@ test('One electron-builder configuration, and every file it names exists', () =>
   assert.doesNotMatch(builderYml, /arch:\s*\[[^\]]*\bia32\b/, 'Electron 45+ dropped win32 ia32 binaries');
   assert.match(builderYml, /NSCameraUsageDescription/);
   assert.match(builderYml, /NSLocalNetworkUsageDescription/);
+  assert.match(builderYml, /NSBluetoothAlwaysUsageDescription/);
   const plist = read('build/entitlements.mac.plist');
   assert.match(plist, /com\.apple\.security\.device\.camera/);
+  assert.match(plist, /com\.apple\.security\.device\.bluetooth/);
   assert.doesNotMatch(plist, /network\.server|device\.audio-input/);
 });
 
@@ -362,7 +370,7 @@ test('Electron is a supported major and the lockfile agrees with package.json', 
   const installed = lock.packages['node_modules/electron'].version;
   const major = Number(installed.split('.')[0]);
   assert.ok(major >= 43, `Electron ${installed} is past end of support`);
-  assert.equal(pkg.version, '1.1.8');
+  assert.equal(pkg.version, '1.1.9');
   assert.equal(lock.version, pkg.version);
   assert.equal(lock.packages[''].version, pkg.version);
 });

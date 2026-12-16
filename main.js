@@ -6,6 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const policy = require('./src/policy');
 const lanPrinter = require('./src/lanPrinter');
+const bluetoothPrinter = require('./src/bluetoothPrinter');
 const brotherQlPrinter = require('./src/brotherQlPrinter');
 const localPrintBridge = require('./src/localPrintBridge');
 const printSpoolMod = require('./src/printSpool');
@@ -357,25 +358,51 @@ function createMenu() {
 }
 
 function getPrinterTrayStatusLine() {
-  if (!lastPrinterState || !lastPrinterState.host) {
+  if (!lastPrinterState || (!lastPrinterState.host && !lastPrinterState.queueName)) {
     return 'Star Printer: Not Checked Yet';
   }
-  const host = lastPrinterState.host;
-  if (lastPrinterState.coverOpen) return `Star Printer Alert: Cover Open (${host})`;
-  if (lastPrinterState.paperOut) return `Star Printer Alert: Paper Out (${host})`;
-  if (lastPrinterState.cutterError) return `Star Printer Alert: Cutter Error (${host})`;
-  if (lastPrinterState.offline || lastPrinterState.online === false) return `Star Printer: Offline (${host})`;
-  if (lastPrinterState.paperLow) return `Star Printer Warning: Paper Low (${host})`;
-  return `Star Printer: Online (${host})`;
+  const target = lastPrinterState.transport === 'bluetooth'
+    ? `Bluetooth: ${lastPrinterState.queueName || lastPrinterState.name || 'Star TSP100III'}`
+    : lastPrinterState.host;
+  if (lastPrinterState.coverOpen) return `Star Printer Alert: Cover Open (${target})`;
+  if (lastPrinterState.paperOut) return `Star Printer Alert: Paper Out (${target})`;
+  if (lastPrinterState.cutterError) return `Star Printer Alert: Cutter Error (${target})`;
+  if (lastPrinterState.offline || lastPrinterState.online === false) return `Star Printer: Offline (${target})`;
+  if (lastPrinterState.paperLow) return `Star Printer Warning: Paper Low (${target})`;
+  return `Star Printer: Online (${target})`;
 }
 
 function recordPrinterActivity(info) {
   if (!info || typeof info !== 'object') return;
-  if (info.host) {
-    const prev = lastPrinterState || {};
+  if (info.transport === 'bluetooth' && info.queueName) {
+    const prev = lastPrinterState && lastPrinterState.transport === 'bluetooth' && lastPrinterState.queueName === info.queueName
+      ? lastPrinterState
+      : {};
     lastPrinterState = {
+      transport: 'bluetooth',
+      queueName: info.queueName,
+      address: info.address || prev.address || '',
+      host: '',
+      port: 0,
+      name: info.name || prev.name || 'Star TSP100III Bluetooth',
+      online: typeof info.online === 'boolean' ? info.online : prev.online !== false,
+      offline: typeof info.offline === 'boolean' ? info.offline : info.online === false,
+      coverOpen: Boolean(info.coverOpen),
+      paperOut: Boolean(info.paperOut),
+      paperLow: Boolean(info.paperLow),
+      cutterError: Boolean(info.cutterError),
+      statusSupported: typeof info.statusSupported === 'boolean' ? info.statusSupported : Boolean(prev.statusSupported),
+      statusSource: info.statusSource || prev.statusSource || 'cups-starbluetooth',
+      checkedAt: new Date().toISOString(),
+    };
+  } else if (info.host) {
+    const prev = lastPrinterState && lastPrinterState.host === info.host ? lastPrinterState : {};
+    lastPrinterState = {
+      transport: 'lan',
       host: info.host,
       port: info.port || prev.port || 9100,
+      queueName: '',
+      address: '',
       name: info.name || prev.name || 'Star TSP100III',
       online: typeof info.online === 'boolean' ? info.online : prev.online !== false,
       offline: typeof info.offline === 'boolean' ? info.offline : info.online === false,
@@ -391,12 +418,50 @@ function recordPrinterActivity(info) {
   updateTrayMenu();
 }
 
+function scanPreferredStarPrinterForTray() {
+  return bluetoothPrinter.discoverBluetoothPrinters().then((btRes) => {
+    const btStar = btRes && Array.isArray(btRes.printers)
+      ? (btRes.printers.find((p) => p && p.online && p.isStarTsp100)
+        || btRes.printers.find((p) => p && p.isStarTsp100)
+        || btRes.printers.find((p) => p && p.isThermalReceiptPrinter))
+      : null;
+    if (btStar) {
+      recordPrinterActivity({
+        transport: 'bluetooth',
+        queueName: btStar.queueName,
+        address: btStar.address || '',
+        name: btStar.name,
+        online: Boolean(btStar.online),
+        offline: Boolean(btStar.offline),
+        coverOpen: Boolean(btStar.coverOpen),
+        paperOut: Boolean(btStar.paperOut),
+        paperLow: Boolean(btStar.paperLow),
+        cutterError: Boolean(btStar.cutterError),
+        statusSupported: Boolean(btStar.statusSupported),
+        statusSource: btStar.statusSource || 'cups-starbluetooth',
+      });
+      return;
+    }
+    return lanPrinter.discoverLanPrinters({ fastStarOnly: true }).then((res) => {
+      const star = res && Array.isArray(res.printers)
+        ? (res.printers.find((p) => p && p.isStarTsp100) || res.printers.find((p) => p && p.isThermalReceiptPrinter))
+        : null;
+      if (star) {
+        recordPrinterActivity({ host: star.host, port: star.port, name: star.name, online: true });
+        lanPrinter.queryStarPrinterStatus({ host: star.host, port: star.port }).then((st) => {
+          if (st) recordPrinterActivity(Object.assign({ host: star.host, port: star.port, name: star.name }, st));
+        }).catch(() => {});
+      }
+    });
+  }).catch(() => {});
+}
+
 function updateTrayMenu() {
   if (!tray) return;
   const showLoginToggle = canManageLoginItem();
   const spoolCount = printSpool ? printSpool.count() : 0;
   const printerLine = getPrinterTrayStatusLine();
-  const hasPrinterHost = Boolean(lastPrinterState && lastPrinterState.host);
+  const hasActivePrinter = Boolean(lastPrinterState && (lastPrinterState.host || lastPrinterState.queueName));
   const tooltipParts = ['Club Commander', printerLine];
   if (spoolCount > 0) tooltipParts.push(`Spooled Jobs: ${spoolCount}`);
   try {
@@ -436,26 +501,21 @@ function updateTrayMenu() {
       },
       { type: 'separator' },
       {
-        label: 'Rescan Star LAN Printers',
+        label: 'Rescan Star Printers',
         click: () => {
-          lanPrinter.discoverLanPrinters({ fastStarOnly: true }).then((res) => {
-            const star = res && Array.isArray(res.printers)
-              ? (res.printers.find((p) => p && p.isStarTsp100) || res.printers.find((p) => p && p.isThermalReceiptPrinter))
-              : null;
-            if (star) {
-              recordPrinterActivity({ host: star.host, port: star.port, name: star.name, online: true });
-              lanPrinter.queryStarPrinterStatus({ host: star.host, port: star.port }).then((st) => {
-                if (st) recordPrinterActivity(Object.assign({ host: star.host, port: star.port, name: star.name }, st));
-              }).catch(() => {});
-            }
-          }).catch(() => {});
+          scanPreferredStarPrinterForTray();
         },
       },
       {
         label: 'Kick Cash Drawer',
-        enabled: hasPrinterHost,
+        enabled: hasActivePrinter,
         click: () => {
-          if (!lastPrinterState || !lastPrinterState.host) return;
+          if (!lastPrinterState) return;
+          if (lastPrinterState.transport === 'bluetooth' && lastPrinterState.queueName) {
+            bluetoothPrinter.kickBluetoothCashDrawer({ queueName: lastPrinterState.queueName }).catch(() => {});
+            return;
+          }
+          if (!lastPrinterState.host) return;
           lanPrinter.kickCashDrawer({ host: lastPrinterState.host, port: lastPrinterState.port || 9100 }).catch(() => {});
         },
       },
@@ -885,12 +945,164 @@ function installLanPrinterIpc() {
       port: safeParams.port,
     });
   });
+
+  ipcMain.handle('commander:bluetooth-printer:discover', async (event) => {
+    assertTrustedIpcSender(event);
+    const result = await bluetoothPrinter.discoverBluetoothPrinters();
+    if (result && Array.isArray(result.printers)) {
+      const star = result.printers.find((p) => p && p.online && p.isStarTsp100)
+        || result.printers.find((p) => p && p.isStarTsp100)
+        || result.printers.find((p) => p && p.isThermalReceiptPrinter);
+      if (star) {
+        recordPrinterActivity({
+          transport: 'bluetooth',
+          queueName: star.queueName,
+          address: star.address || '',
+          name: star.name,
+          online: Boolean(star.online),
+          offline: Boolean(star.offline),
+          coverOpen: Boolean(star.coverOpen),
+          paperOut: Boolean(star.paperOut),
+          paperLow: Boolean(star.paperLow),
+          cutterError: Boolean(star.cutterError),
+          statusSupported: Boolean(star.statusSupported),
+          statusSource: star.statusSource || 'cups-starbluetooth',
+        });
+      }
+    }
+    return result;
+  });
+
+  ipcMain.handle('commander:bluetooth-printer:probe', async (event, params) => {
+    assertTrustedIpcSender(event);
+    const safeParams = params && typeof params === 'object' ? params : {};
+    const result = await bluetoothPrinter.probeBluetoothPrinter({
+      queueName: typeof safeParams.queueName === 'string' ? safeParams.queueName : undefined,
+    });
+    if (result && result.printer) {
+      recordPrinterActivity(Object.assign({
+        transport: 'bluetooth',
+        queueName: result.printer.queueName,
+        address: result.printer.address || '',
+        name: result.printer.name,
+        online: Boolean(result.reachable),
+      }, result.status || {}));
+    }
+    return result;
+  });
+
+  ipcMain.handle('commander:bluetooth-printer:status', async (event, params) => {
+    assertTrustedIpcSender(event);
+    const safeParams = params && typeof params === 'object' ? params : {};
+    const result = await bluetoothPrinter.queryBluetoothPrinterStatus({
+      queueName: typeof safeParams.queueName === 'string' ? safeParams.queueName : undefined,
+    });
+    if (result && result.queueName) {
+      recordPrinterActivity(Object.assign({
+        transport: 'bluetooth',
+        queueName: result.queueName,
+        address: result.address || '',
+        name: result.name || result.queueName,
+      }, result));
+    }
+    return result;
+  });
+
+  ipcMain.handle('commander:bluetooth-printer:print-raw', async (event, params) => {
+    assertTrustedIpcSender(event);
+    const safeParams = params && typeof params === 'object' ? params : {};
+    const result = await bluetoothPrinter.sendRawToBluetoothPrinter({
+      queueName: typeof safeParams.queueName === 'string' ? safeParams.queueName : undefined,
+      bytes: safeParams.bytes,
+      title: typeof safeParams.title === 'string' ? safeParams.title : undefined,
+      openDrawer: safeParams.openDrawer === true,
+      buzzer: safeParams.buzzer === true,
+    });
+    if (result && result.ok && result.printed) {
+      recordPrinterActivity({
+        transport: 'bluetooth',
+        queueName: result.queueName || safeParams.queueName,
+        address: result.address || '',
+        name: result.name || result.queueName || 'Star TSP100III Bluetooth',
+        online: true,
+      });
+      return result;
+    }
+    if (printSpool && safeParams.spoolOnFailure === true && (result?.queueName || safeParams.queueName)) {
+      const targetQueue = result?.queueName || safeParams.queueName;
+      const spooled = printSpool.enqueue({
+        transport: 'bluetooth',
+        queueName: targetQueue,
+        bytes: safeParams.bytes,
+        title: safeParams.title,
+        openDrawer: safeParams.openDrawer === true,
+        buzzer: safeParams.buzzer === true,
+        error: (result && result.error) || 'Bluetooth Print Failed',
+      });
+      if (spooled && spooled.ok) {
+        recordPrinterActivity({ transport: 'bluetooth', queueName: targetQueue, online: false });
+        return Object.assign({}, result, { spooled: true, spoolId: spooled.entry.id, spoolCount: spooled.count });
+      }
+    }
+    return result;
+  });
+
+  ipcMain.handle('commander:bluetooth-printer:print-raw-batch', async (event, params) => {
+    assertTrustedIpcSender(event);
+    const safeParams = params && typeof params === 'object' ? params : {};
+    const result = await bluetoothPrinter.sendRawBatchToBluetoothPrinter({
+      queueName: typeof safeParams.queueName === 'string' ? safeParams.queueName : undefined,
+      payloads: safeParams.payloads,
+      title: typeof safeParams.title === 'string' ? safeParams.title : undefined,
+      openDrawerOnLast: safeParams.openDrawerOnLast === true,
+      buzzer: safeParams.buzzer === true,
+    });
+    if (result && result.ok && result.printed) {
+      recordPrinterActivity({
+        transport: 'bluetooth',
+        queueName: result.queueName || safeParams.queueName,
+        address: result.address || '',
+        name: result.name || result.queueName || 'Star TSP100III Bluetooth',
+        online: true,
+      });
+      return result;
+    }
+    if (printSpool && safeParams.spoolOnFailure === true && Array.isArray(safeParams.payloads) && (result?.queueName || safeParams.queueName)) {
+      const bufs = safeParams.payloads.map((p) => lanPrinter.normalizePayloadBytes(p)).filter(Boolean);
+      if (bufs.length === safeParams.payloads.length && bufs.length > 0) {
+        const targetQueue = result?.queueName || safeParams.queueName;
+        const spooled = printSpool.enqueue({
+          transport: 'bluetooth',
+          queueName: targetQueue,
+          bytes: Buffer.concat(bufs),
+          title: safeParams.title || `Batch (${bufs.length} Slips)`,
+          openDrawer: safeParams.openDrawerOnLast === true,
+          buzzer: safeParams.buzzer === true,
+          error: (result && result.error) || 'Batch Bluetooth Print Failed',
+        });
+        if (spooled && spooled.ok) {
+          recordPrinterActivity({ transport: 'bluetooth', queueName: targetQueue, online: false });
+          return Object.assign({}, result, { spooled: true, spoolId: spooled.entry.id, spoolCount: spooled.count });
+        }
+      }
+    }
+    return result;
+  });
+
+  ipcMain.handle('commander:bluetooth-printer:kick-drawer', async (event, params) => {
+    assertTrustedIpcSender(event);
+    const safeParams = params && typeof params === 'object' ? params : {};
+    return bluetoothPrinter.kickBluetoothCashDrawer({
+      queueName: typeof safeParams.queueName === 'string' ? safeParams.queueName : undefined,
+    });
+  });
 }
 
 function installLocalPrintBridge() {
   printSpool = printSpoolMod.createPrintSpool({
     filePath: path.join(app.getPath('userData'), 'print-spool.json'),
     sendRaw: (params) => lanPrinter.sendRawToLanPrinter(params),
+    sendRawBluetooth: (params) => bluetoothPrinter.sendRawToBluetoothPrinter(params),
   });
   localBridge = localPrintBridge.createLocalPrintBridge({
     version: app.getVersion(),
@@ -919,6 +1131,9 @@ function installLocalPrintBridge() {
       console.warn('Local print bridge did not start:', res && res.error);
     }
     updateTrayMenu();
+    if (!process.env.CLUB_COMMANDER_SMOKE_TEST) {
+      scanPreferredStarPrinterForTray();
+    }
   });
 }
 

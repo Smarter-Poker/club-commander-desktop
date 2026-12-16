@@ -777,3 +777,149 @@ test('Local print bridge serves v1.1.8 batch TCP 9100, disk spool, VLAN savedHos
     await bridge.close();
   }
 });
+
+test('Local print bridge serves v1.1.9 Bluetooth Star TSP100III discovery, probe, status, raw single/batch print, drawer kick, and spool-on-failure', async () => {
+  const { createPrintSpool } = require('../src/printSpool');
+  const received = { print: null, batch: null, kick: null, activity: [] };
+  let failBt = false;
+
+  const spool = createPrintSpool({
+    sendRawBluetooth: async (params) => {
+      if (failBt) return { ok: false, printed: false, error: 'Offline' };
+      received.print = params;
+      return { ok: true, printed: true, transport: 'bluetooth', queueName: params.queueName, bytesWritten: params.bytes.length };
+    },
+  });
+
+  const btPrinter = {
+    id: 'cups:Star_TSP100IIIBI',
+    queueName: 'Star_TSP100IIIBI',
+    address: '00:11:62:60:FB:99',
+    name: 'Star TSP100III Bluetooth Receipt Printer',
+    manufacturer: 'Star Micronics',
+    model: 'TSP100IIIBI',
+    transport: 'bluetooth',
+    protocol: 'star-graphic',
+    isStarTsp100: true,
+    isThermalReceiptPrinter: true,
+    online: true,
+    offline: false,
+    coverOpen: false,
+    paperOut: false,
+    paperLow: false,
+    cutterError: false,
+    statusSupported: true,
+    statusSource: 'cups-starbluetooth',
+  };
+
+  const bridge = createLocalPrintBridge({
+    version: '1.1.9',
+    spool,
+    onPrinterActivity: (info) => received.activity.push(info),
+    discoverBluetooth: async () => ({ ok: true, printers: [btPrinter], pairedUnconfigured: [], durationMs: 12 }),
+    probeBluetooth: async () => ({ ok: true, reachable: true, printer: btPrinter, status: { ok: true, online: true } }),
+    statusBluetooth: async () => ({ ok: true, online: true, offline: false, coverOpen: false, paperOut: false, paperLow: false, cutterError: false, statusSupported: true, statusSource: 'cups-starbluetooth', queueName: 'Star_TSP100IIIBI', address: '00:11:62:60:FB:99' }),
+    printRawBluetooth: async (params) => {
+      if (failBt) return { ok: false, printed: false, queueName: params.queueName || 'Star_TSP100IIIBI', error: 'Bluetooth Offline' };
+      received.print = params;
+      return { ok: true, printed: true, transport: 'bluetooth', queueName: params.queueName || 'Star_TSP100IIIBI', address: '00:11:62:60:FB:99', bytesWritten: params.bytes.length };
+    },
+    printRawBatchBluetooth: async (params) => {
+      received.batch = params;
+      return { ok: true, printed: true, batch: true, count: params.payloads.length, transport: 'bluetooth', queueName: params.queueName || 'Star_TSP100IIIBI', bytesWritten: params.payloads.reduce((s, b) => s + b.length, 0) };
+    },
+    kickDrawerBluetooth: async (params) => {
+      received.kick = params;
+      return { ok: true, kicked: true, transport: 'bluetooth', queueName: params.queueName || 'Star_TSP100IIIBI', bytesWritten: 1 };
+    },
+  });
+
+  const started = await bridge.start(0);
+  assert.equal(started.ok, true);
+  const trustedOrigin = 'https://commander.smarter.poker';
+
+  try {
+    const health = await requestJson(started.port, { path: '/health', headers: { Origin: trustedOrigin } });
+    assert.equal(health.status, 200);
+    assert.equal(health.json.capabilities.bluetoothStar, true);
+
+    const disc = await requestJson(started.port, { method: 'POST', path: '/bluetooth/discover', headers: { Origin: trustedOrigin }, body: {} });
+    assert.equal(disc.status, 200);
+    assert.equal(disc.json.printers.length, 1);
+    assert.equal(disc.json.printers[0].queueName, 'Star_TSP100IIIBI');
+
+    const probe = await requestJson(started.port, { method: 'POST', path: '/bluetooth/probe', headers: { Origin: trustedOrigin }, body: { queueName: 'Star_TSP100IIIBI' } });
+    assert.equal(probe.status, 200);
+    assert.equal(probe.json.reachable, true);
+
+    const status = await requestJson(started.port, { method: 'POST', path: '/bluetooth/status', headers: { Origin: trustedOrigin }, body: { queueName: 'Star_TSP100IIIBI' } });
+    assert.equal(status.status, 200);
+    assert.equal(status.json.online, true);
+
+    const b1 = Buffer.from([0x1b, 0x2a, 0x72, 0x41, 0x1b, 0x2a, 0x72, 0x42]).toString('base64');
+    const printed = await requestJson(started.port, {
+      method: 'POST',
+      path: '/bluetooth/print-raw',
+      headers: { Origin: trustedOrigin },
+      body: { queueName: 'Star_TSP100IIIBI', bytesBase64: b1, openDrawer: true, buzzer: true, title: 'Buy-In #1' },
+    });
+    assert.equal(printed.status, 200);
+    assert.equal(printed.json.printed, true);
+    assert.equal(received.print.openDrawer, true);
+    assert.equal(received.print.buzzer, true);
+
+    const batch = await requestJson(started.port, {
+      method: 'POST',
+      path: '/bluetooth/print-raw-batch',
+      headers: { Origin: trustedOrigin },
+      body: { queueName: 'Star_TSP100IIIBI', payloadsBase64: [b1, b1], openDrawerOnLast: true },
+    });
+    assert.equal(batch.status, 200);
+    assert.equal(batch.json.batch, true);
+    assert.equal(batch.json.count, 2);
+
+    const kick = await requestJson(started.port, {
+      method: 'POST',
+      path: '/bluetooth/kick-drawer',
+      headers: { Origin: trustedOrigin },
+      body: { queueName: 'Star_TSP100IIIBI' },
+    });
+    assert.equal(kick.status, 200);
+    assert.equal(kick.json.kicked, true);
+
+    // Offline Bluetooth print with spoolOnFailure persists and recovers on /spool/retry
+    failBt = true;
+    const failed = await requestJson(started.port, {
+      method: 'POST',
+      path: '/bluetooth/print-raw',
+      headers: { Origin: trustedOrigin },
+      body: { queueName: 'Star_TSP100IIIBI', bytesBase64: b1, spoolOnFailure: true, title: 'Offline BT Receipt' },
+    });
+    assert.equal(failed.status, 200);
+    assert.equal(failed.json.printed, false);
+    assert.equal(failed.json.spooled, true);
+    assert.equal(failed.json.spoolCount, 1);
+
+    failBt = false;
+    const retried = await requestJson(started.port, {
+      method: 'POST',
+      path: '/spool/retry',
+      headers: { Origin: trustedOrigin },
+      body: {},
+    });
+    assert.equal(retried.status, 200);
+    assert.equal(retried.json.succeeded, 1);
+    assert.equal(retried.json.remaining, 0);
+
+    // Untrusted origin blocked
+    const evil = await requestJson(started.port, {
+      method: 'POST',
+      path: '/bluetooth/discover',
+      headers: { Origin: 'https://evil.example' },
+      body: {},
+    });
+    assert.equal(evil.status, 403);
+  } finally {
+    await bridge.close();
+  }
+});
