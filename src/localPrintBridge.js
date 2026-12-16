@@ -21,6 +21,7 @@
 const http = require('node:http');
 const policy = require('./policy');
 const lanPrinter = require('./lanPrinter');
+const bluetoothPrinter = require('./bluetoothPrinter');
 const brotherQlPrinter = require('./brotherQlPrinter');
 
 const LOCAL_BRIDGE_HOST = '127.0.0.1';
@@ -148,6 +149,24 @@ function createLocalPrintBridge(options = {}) {
   const networkDiagnosticsImpl = typeof options.networkDiagnostics === 'function'
     ? options.networkDiagnostics
     : (params) => lanPrinter.runLanNetworkDiagnostics(params);
+  const discoverBluetoothImpl = typeof options.discoverBluetooth === 'function'
+    ? options.discoverBluetooth
+    : () => bluetoothPrinter.discoverBluetoothPrinters();
+  const probeBluetoothImpl = typeof options.probeBluetooth === 'function'
+    ? options.probeBluetooth
+    : (params) => bluetoothPrinter.probeBluetoothPrinter(params);
+  const statusBluetoothImpl = typeof options.statusBluetooth === 'function'
+    ? options.statusBluetooth
+    : (params) => bluetoothPrinter.queryBluetoothPrinterStatus(params);
+  const printRawBluetoothImpl = typeof options.printRawBluetooth === 'function'
+    ? options.printRawBluetooth
+    : (params) => bluetoothPrinter.sendRawToBluetoothPrinter(params);
+  const printRawBatchBluetoothImpl = typeof options.printRawBatchBluetooth === 'function'
+    ? options.printRawBatchBluetooth
+    : (params) => bluetoothPrinter.sendRawBatchToBluetoothPrinter(params);
+  const kickDrawerBluetoothImpl = typeof options.kickDrawerBluetooth === 'function'
+    ? options.kickDrawerBluetooth
+    : (params) => bluetoothPrinter.kickBluetoothCashDrawer(params);
   const spool = options.spool && typeof options.spool === 'object' ? options.spool : null;
   const getLastPrinter = typeof options.getLastPrinter === 'function' ? options.getLastPrinter : () => null;
   const getUpdateStatus = typeof options.getUpdateStatus === 'function' ? options.getUpdateStatus : () => 'idle';
@@ -251,6 +270,7 @@ function createLocalPrintBridge(options = {}) {
             diskSpool: Boolean(spool),
             mdnsDiscovery: true,
             networkDiagnostics: true,
+            bluetoothStar: true,
           },
         }, origin);
         return;
@@ -551,6 +571,243 @@ function createLocalPrintBridge(options = {}) {
         }
         const result = await networkDiagnosticsImpl({ host: body.host, port: body.port });
         sendJson(res, 200, result, origin);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/bluetooth/discover') {
+        const result = await discoverBluetoothImpl();
+        if (onPrinterActivity && result && Array.isArray(result.printers)) {
+          const star = result.printers.find((p) => p && p.online && p.isStarTsp100)
+            || result.printers.find((p) => p && p.isStarTsp100)
+            || result.printers.find((p) => p && p.isThermalReceiptPrinter);
+          if (star) {
+            onPrinterActivity({
+              type: 'bluetooth-discover',
+              transport: 'bluetooth',
+              queueName: star.queueName,
+              address: star.address || '',
+              name: star.name,
+              online: Boolean(star.online),
+              offline: Boolean(star.offline),
+              coverOpen: Boolean(star.coverOpen),
+              paperOut: Boolean(star.paperOut),
+              paperLow: Boolean(star.paperLow),
+              cutterError: Boolean(star.cutterError),
+              statusSupported: Boolean(star.statusSupported),
+              statusSource: star.statusSource || 'cups-starbluetooth',
+            });
+          }
+        }
+        sendJson(res, 200, result, origin);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/bluetooth/probe') {
+        const body = await readJsonBody(req);
+        const result = await probeBluetoothImpl({
+          queueName: typeof body.queueName === 'string' ? body.queueName : undefined,
+        });
+        if (onPrinterActivity && result && result.printer) {
+          onPrinterActivity(Object.assign({
+            type: 'bluetooth-probe',
+            transport: 'bluetooth',
+            queueName: result.printer.queueName,
+            address: result.printer.address || '',
+            name: result.printer.name,
+            online: Boolean(result.reachable),
+          }, result.status || {}));
+        }
+        sendJson(res, 200, result, origin);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/bluetooth/status') {
+        const body = await readJsonBody(req);
+        const result = await statusBluetoothImpl({
+          queueName: typeof body.queueName === 'string' ? body.queueName : undefined,
+        });
+        if (onPrinterActivity && result && result.queueName) {
+          onPrinterActivity(Object.assign({
+            type: 'bluetooth-status',
+            transport: 'bluetooth',
+            queueName: result.queueName,
+            address: result.address || '',
+            name: result.name || result.queueName,
+          }, result));
+        }
+        sendJson(res, 200, result, origin);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/bluetooth/kick-drawer') {
+        const body = await readJsonBody(req);
+        const result = await kickDrawerBluetoothImpl({
+          queueName: typeof body.queueName === 'string' ? body.queueName : undefined,
+        });
+        sendJson(res, 200, result, origin);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/bluetooth/print-raw') {
+        const body = await readJsonBody(req);
+        let bytes = null;
+        if (typeof body.bytesBase64 === 'string' && body.bytesBase64.length > 0) {
+          bytes = decodeStrictBase64(body.bytesBase64);
+          if (!bytes) {
+            sendJson(res, 400, { ok: false, printed: false, error: 'Invalid Base64 Print Payload.' }, origin);
+            return;
+          }
+        } else if (Array.isArray(body.bytes)) {
+          if (body.bytes.length === 0) {
+            sendJson(res, 400, { ok: false, printed: false, error: 'Print Payload Is Empty.' }, origin);
+            return;
+          }
+          if (body.bytes.length > lanPrinter.MAX_RAW_PAYLOAD_BYTES) {
+            sendJson(res, 413, { ok: false, printed: false, error: 'Print Payload Exceeds 2 MB Limit.' }, origin);
+            return;
+          }
+          bytes = lanPrinter.normalizePayloadBytes(body.bytes);
+          if (!bytes) {
+            sendJson(res, 400, { ok: false, printed: false, error: 'Invalid Byte Array Print Payload.' }, origin);
+            return;
+          }
+        }
+        if (!bytes || bytes.length === 0) {
+          sendJson(res, 400, { ok: false, printed: false, error: 'Print Payload Is Empty.' }, origin);
+          return;
+        }
+        const openDrawer = body.openDrawer === true;
+        const buzzer = body.buzzer === true;
+        const extraLen = (openDrawer ? lanPrinter.STAR_CASH_DRAWER_KICK_BYTES.length : 0)
+          + (buzzer ? lanPrinter.STAR_BUZZER_BYTES.length : 0);
+        if (bytes.length > lanPrinter.MAX_RAW_PAYLOAD_BYTES - extraLen) {
+          sendJson(res, 413, { ok: false, printed: false, error: 'Print Payload Exceeds 2 MB Limit.' }, origin);
+          return;
+        }
+        const result = await printRawBluetoothImpl({
+          queueName: typeof body.queueName === 'string' ? body.queueName : undefined,
+          bytes,
+          title: typeof body.title === 'string' ? body.title : undefined,
+          ...(openDrawer ? { openDrawer: true } : {}),
+          ...(buzzer ? { buzzer: true } : {}),
+        });
+        let enriched = result;
+        if (result && result.ok && result.printed) {
+          if (onPrinterActivity) {
+            onPrinterActivity({
+              type: 'bluetooth-print',
+              transport: 'bluetooth',
+              queueName: result.queueName || body.queueName,
+              address: result.address || '',
+              name: result.name || result.queueName || 'Star TSP100III Bluetooth',
+              online: true,
+            });
+          }
+        } else if (spool && body.spoolOnFailure === true && (result?.queueName || body.queueName)) {
+          const targetQueue = result?.queueName || body.queueName;
+          const spooled = spool.enqueue({
+            transport: 'bluetooth',
+            queueName: targetQueue,
+            bytes,
+            title: body.title,
+            openDrawer,
+            buzzer,
+            error: (result && result.error) || 'Bluetooth Print Failed',
+          });
+          if (spooled && spooled.ok) {
+            enriched = Object.assign({}, result, { spooled: true, spoolId: spooled.entry.id, spoolCount: spooled.count });
+            if (onPrinterActivity) {
+              onPrinterActivity({
+                type: 'spool',
+                transport: 'bluetooth',
+                queueName: targetQueue,
+                online: false,
+              });
+            }
+          }
+        }
+        sendJson(res, 200, enriched, origin);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/bluetooth/print-raw-batch') {
+        const body = await readJsonBody(req);
+        const rawList = body.payloadsBase64;
+        if (!Array.isArray(rawList) || rawList.length === 0 || rawList.length > lanPrinter.MAX_BATCH_SLIPS) {
+          sendJson(res, 400, {
+            ok: false,
+            printed: false,
+            error: `Batch Print Requires Between 1 And ${lanPrinter.MAX_BATCH_SLIPS} Base64 Slips.`,
+          }, origin);
+          return;
+        }
+        const payloads = [];
+        let totalLen = 0;
+        for (let i = 0; i < rawList.length; i += 1) {
+          const decoded = decodeStrictBase64(rawList[i]);
+          if (!decoded) {
+            sendJson(res, 400, {
+              ok: false,
+              printed: false,
+              error: `Invalid Base64 Print Payload At Index ${i}.`,
+            }, origin);
+            return;
+          }
+          totalLen += decoded.length;
+          payloads.push(decoded);
+        }
+        const openDrawerOnLast = body.openDrawerOnLast === true;
+        const buzzer = body.buzzer === true;
+        const extraLen = (openDrawerOnLast ? lanPrinter.STAR_CASH_DRAWER_KICK_BYTES.length : 0)
+          + (buzzer ? lanPrinter.STAR_BUZZER_BYTES.length : 0);
+        if (totalLen + extraLen > lanPrinter.MAX_BATCH_PAYLOAD_BYTES) {
+          sendJson(res, 413, { ok: false, printed: false, error: 'Batch Print Payload Exceeds 4 MB Limit.' }, origin);
+          return;
+        }
+        const result = await printRawBatchBluetoothImpl({
+          queueName: typeof body.queueName === 'string' ? body.queueName : undefined,
+          payloads,
+          title: typeof body.title === 'string' ? body.title : undefined,
+          ...(openDrawerOnLast ? { openDrawerOnLast: true } : {}),
+          ...(buzzer ? { buzzer: true } : {}),
+        });
+        let enriched = result;
+        if (result && result.ok && result.printed) {
+          if (onPrinterActivity) {
+            onPrinterActivity({
+              type: 'bluetooth-print',
+              transport: 'bluetooth',
+              queueName: result.queueName || body.queueName,
+              address: result.address || '',
+              name: result.name || result.queueName || 'Star TSP100III Bluetooth',
+              online: true,
+            });
+          }
+        } else if (spool && body.spoolOnFailure === true && (result?.queueName || body.queueName)) {
+          const targetQueue = result?.queueName || body.queueName;
+          const combined = Buffer.concat(payloads, totalLen);
+          const spooled = spool.enqueue({
+            transport: 'bluetooth',
+            queueName: targetQueue,
+            bytes: combined,
+            title: body.title || `Batch (${payloads.length} Slips)`,
+            openDrawer: openDrawerOnLast,
+            buzzer,
+            error: (result && result.error) || 'Batch Bluetooth Print Failed',
+          });
+          if (spooled && spooled.ok) {
+            enriched = Object.assign({}, result, { spooled: true, spoolId: spooled.entry.id, spoolCount: spooled.count });
+            if (onPrinterActivity) {
+              onPrinterActivity({
+                type: 'spool',
+                transport: 'bluetooth',
+                queueName: targetQueue,
+                online: false,
+              });
+            }
+          }
+        }
+        sendJson(res, 200, enriched, origin);
         return;
       }
 

@@ -19,6 +19,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const lanPrinter = require('./lanPrinter');
+const bluetoothPrinter = require('./bluetoothPrinter');
 
 const MAX_SPOOL_ITEMS = 25;
 const MAX_SPOOL_ENTRY_BYTES = 256 * 1024; // 256 KiB binary per spooled receipt
@@ -40,8 +41,10 @@ function toPublicEntry(entry) {
   return {
     id: entry.id,
     createdAt: entry.createdAt,
-    host: entry.host,
-    port: entry.port,
+    transport: entry.transport === 'bluetooth' ? 'bluetooth' : 'lan',
+    host: entry.host || '',
+    port: entry.port || 0,
+    ...(entry.queueName ? { queueName: entry.queueName } : {}),
     title: entry.title,
     byteLength: entry.byteLength,
     openDrawer: Boolean(entry.openDrawer),
@@ -59,6 +62,9 @@ function createPrintSpool(options = {}) {
   const sendRawImpl = typeof options.sendRaw === 'function'
     ? options.sendRaw
     : (params) => lanPrinter.sendRawToLanPrinter(params);
+  const sendRawBluetoothImpl = typeof options.sendRawBluetooth === 'function'
+    ? options.sendRawBluetooth
+    : (params) => bluetoothPrinter.sendRawToBluetoothPrinter(params);
   const validateOptions = options._validateOptionsForTest || undefined;
   const nowFn = typeof options.now === 'function' ? options.now : () => Date.now();
   const ttlMs = Number.isFinite(options.ttlMs) && options.ttlMs > 0 ? options.ttlMs : SPOOL_TTL_MS;
@@ -72,9 +78,14 @@ function createPrintSpool(options = {}) {
   function isValidStoredEntry(raw, now) {
     if (!raw || typeof raw !== 'object') return false;
     if (typeof raw.id !== 'string' || !/^sp_[a-f0-9]{16}$/.test(raw.id)) return false;
-    const host = lanPrinter.validateHost(raw.host, validateOptions);
-    const port = lanPrinter.normalizePrinterPort(raw.port, validateOptions);
-    if (!host || port === null) return false;
+    const isBt = raw.transport === 'bluetooth';
+    if (isBt) {
+      if (!bluetoothPrinter.isValidQueueNameSyntax(raw.queueName)) return false;
+    } else {
+      const host = lanPrinter.validateHost(raw.host, validateOptions);
+      const port = lanPrinter.normalizePrinterPort(raw.port, validateOptions);
+      if (!host || port === null) return false;
+    }
     if (typeof raw.bytesBase64 !== 'string' || raw.bytesBase64.length === 0) return false;
     if (raw.bytesBase64.length % 4 !== 0 || !STRICT_BASE64_RE.test(raw.bytesBase64)) return false;
     const decoded = Buffer.from(raw.bytesBase64, 'base64');
@@ -110,20 +121,25 @@ function createPrintSpool(options = {}) {
           entries = rawList
             .filter((item) => isValidStoredEntry(item, now))
             .slice(-maxItems)
-            .map((item) => ({
-              id: item.id,
-              createdAt: Number(item.createdAt),
-              host: lanPrinter.validateHost(item.host, validateOptions),
-              port: lanPrinter.normalizePrinterPort(item.port, validateOptions),
-              title: sanitizeTitle(item.title),
-              bytesBase64: item.bytesBase64,
-              byteLength: Buffer.from(item.bytesBase64, 'base64').length,
-              openDrawer: Boolean(item.openDrawer),
-              buzzer: Boolean(item.buzzer),
-              attempts: Number.isInteger(item.attempts) && item.attempts > 0 ? item.attempts : 1,
-              lastError: sanitizeError(item.lastError),
-              lastAttemptAt: Number.isFinite(Number(item.lastAttemptAt)) ? Number(item.lastAttemptAt) : Number(item.createdAt),
-            }));
+            .map((item) => {
+              const isBt = item.transport === 'bluetooth';
+              return {
+                id: item.id,
+                createdAt: Number(item.createdAt),
+                transport: isBt ? 'bluetooth' : 'lan',
+                host: isBt ? '' : lanPrinter.validateHost(item.host, validateOptions),
+                port: isBt ? 0 : lanPrinter.normalizePrinterPort(item.port, validateOptions),
+                ...(isBt ? { queueName: String(item.queueName).trim() } : {}),
+                title: sanitizeTitle(item.title),
+                bytesBase64: item.bytesBase64,
+                byteLength: Buffer.from(item.bytesBase64, 'base64').length,
+                openDrawer: Boolean(item.openDrawer),
+                buzzer: Boolean(item.buzzer),
+                attempts: Number.isInteger(item.attempts) && item.attempts > 0 ? item.attempts : 1,
+                lastError: sanitizeError(item.lastError),
+                lastAttemptAt: Number.isFinite(Number(item.lastAttemptAt)) ? Number(item.lastAttemptAt) : Number(item.createdAt),
+              };
+            });
         } catch {
           entries = [];
         }
@@ -152,13 +168,24 @@ function createPrintSpool(options = {}) {
     if (!params || typeof params !== 'object') {
       return { ok: false, error: 'Invalid Spool Job.' };
     }
-    const host = lanPrinter.validateHost(params.host, validateOptions);
-    if (!host) {
-      return { ok: false, error: 'Invalid Local Network Printer Address.' };
-    }
-    const port = lanPrinter.normalizePrinterPort(params.port, validateOptions);
-    if (port === null) {
-      return { ok: false, error: 'Invalid Printer Port (Allowed: 9100-9109).' };
+    const isBt = params.transport === 'bluetooth';
+    let host = '';
+    let port = 0;
+    let queueName = '';
+    if (isBt) {
+      if (!bluetoothPrinter.isValidQueueNameSyntax(params.queueName)) {
+        return { ok: false, error: 'Invalid Bluetooth Printer Queue Name.' };
+      }
+      queueName = String(params.queueName).trim();
+    } else {
+      host = lanPrinter.validateHost(params.host, validateOptions);
+      if (!host) {
+        return { ok: false, error: 'Invalid Local Network Printer Address.' };
+      }
+      port = lanPrinter.normalizePrinterPort(params.port, validateOptions);
+      if (port === null) {
+        return { ok: false, error: 'Invalid Printer Port (Allowed: 9100-9109).' };
+      }
     }
     const bytes = lanPrinter.normalizePayloadBytes(params.bytes);
     if (!bytes) {
@@ -172,8 +199,10 @@ function createPrintSpool(options = {}) {
     const entry = {
       id: `sp_${crypto.randomBytes(8).toString('hex')}`,
       createdAt: now,
+      transport: isBt ? 'bluetooth' : 'lan',
       host,
       port,
+      ...(isBt ? { queueName } : {}),
       title: sanitizeTitle(params.title),
       bytesBase64: bytes.toString('base64'),
       byteLength: bytes.length,
@@ -237,14 +266,25 @@ function createPrintSpool(options = {}) {
       const bytes = Buffer.from(item.bytesBase64, 'base64');
       let res;
       try {
-        // eslint-disable-next-line no-await-in-loop
-        res = await sendRawImpl({
-          host: item.host,
-          port: item.port,
-          bytes,
-          ...(item.openDrawer ? { openDrawer: true } : {}),
-          ...(item.buzzer ? { buzzer: true } : {}),
-        });
+        if (item.transport === 'bluetooth') {
+          // eslint-disable-next-line no-await-in-loop
+          res = await sendRawBluetoothImpl({
+            queueName: item.queueName,
+            bytes,
+            title: item.title,
+            ...(item.openDrawer ? { openDrawer: true } : {}),
+            ...(item.buzzer ? { buzzer: true } : {}),
+          });
+        } else {
+          // eslint-disable-next-line no-await-in-loop
+          res = await sendRawImpl({
+            host: item.host,
+            port: item.port,
+            bytes,
+            ...(item.openDrawer ? { openDrawer: true } : {}),
+            ...(item.buzzer ? { buzzer: true } : {}),
+          });
+        }
       } catch (err) {
         res = { ok: false, printed: false, error: (err && err.message) || 'Retry Failed.' };
       }
@@ -252,7 +292,15 @@ function createPrintSpool(options = {}) {
       if (res && res.ok && res.printed !== false) {
         succeeded += 1;
         entries = entries.filter((entry) => entry.id !== item.id);
-        results.push({ id: item.id, ok: true, printed: true, host: item.host, port: item.port });
+        results.push({
+          id: item.id,
+          ok: true,
+          printed: true,
+          transport: item.transport === 'bluetooth' ? 'bluetooth' : 'lan',
+          host: item.host,
+          port: item.port,
+          ...(item.queueName ? { queueName: item.queueName } : {}),
+        });
       } else {
         failed += 1;
         const idx = entries.findIndex((entry) => entry.id === item.id);
@@ -267,8 +315,10 @@ function createPrintSpool(options = {}) {
           id: item.id,
           ok: false,
           printed: false,
+          transport: item.transport === 'bluetooth' ? 'bluetooth' : 'lan',
           host: item.host,
           port: item.port,
+          ...(item.queueName ? { queueName: item.queueName } : {}),
           error: sanitizeError((res && res.error) || 'Printer Unreachable'),
         });
       }

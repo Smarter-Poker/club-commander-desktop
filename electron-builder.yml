@@ -73,6 +73,7 @@ mac:
   extendInfo:
     NSCameraUsageDescription: Club Commander uses the camera to scan player IDs and membership barcodes.
     NSLocalNetworkUsageDescription: Club Commander discovers and prints receipts to Star TSP100III and thermal printers on your local network.
+    NSBluetoothAlwaysUsageDescription: Club Commander discovers and prints receipts to paired Star TSP100III Bluetooth thermal printers.
 
 dmg:
   icon: assets/icon.icns

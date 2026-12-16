@@ -111,3 +111,59 @@ test('createPrintSpool persists failed LAN print jobs atomically to disk, surviv
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('createPrintSpool persists failed Bluetooth Star TSP100III jobs and dispatches to sendRawBluetooth on retry', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spool-bt-test-'));
+  const filePath = path.join(dir, 'print-spool.json');
+
+  try {
+    const btSent = [];
+    const spool1 = createPrintSpool({
+      filePath,
+      sendRawBluetooth: async (params) => {
+        btSent.push(params);
+        return { ok: true, printed: true, transport: 'bluetooth', queueName: params.queueName, bytesWritten: params.bytes.length };
+      },
+    });
+
+    // Rejects invalid/office Bluetooth queue names
+    assert.equal(spool1.enqueue({ transport: 'bluetooth', queueName: '-bad', bytes: Buffer.from([1, 2]) }).ok, false);
+    assert.equal(spool1.enqueue({ transport: 'bluetooth', queueName: 'Brother_QL_820NWB', bytes: Buffer.from([1, 2]) }).ok, false);
+
+    const btJob = spool1.enqueue({
+      transport: 'bluetooth',
+      queueName: 'Star_TSP100IIIBI',
+      bytes: Buffer.from([0x1b, 0x2a, 0x72, 0x41, 0x1b, 0x2a, 0x72, 0x42]),
+      title: 'Bluetooth Cashier Slip',
+      openDrawer: true,
+      buzzer: true,
+      error: 'Bluetooth Printer Offline',
+    });
+    assert.equal(btJob.ok, true);
+    assert.equal(btJob.entry.transport, 'bluetooth');
+    assert.equal(btJob.entry.queueName, 'Star_TSP100IIIBI');
+
+    // Reload from disk and retry via sendRawBluetooth
+    const spool2 = createPrintSpool({
+      filePath,
+      sendRawBluetooth: async (params) => {
+        btSent.push(params);
+        return { ok: true, printed: true, transport: 'bluetooth', queueName: params.queueName, bytesWritten: params.bytes.length };
+      },
+    });
+    assert.equal(spool2.count(), 1);
+    assert.equal(spool2.list()[0].transport, 'bluetooth');
+    assert.equal(spool2.list()[0].queueName, 'Star_TSP100IIIBI');
+
+    const retried = await spool2.retry();
+    assert.equal(retried.ok, true);
+    assert.equal(retried.succeeded, 1);
+    assert.equal(retried.remaining, 0);
+    assert.equal(btSent.length, 1);
+    assert.equal(btSent[0].queueName, 'Star_TSP100IIIBI');
+    assert.equal(btSent[0].openDrawer, true);
+    assert.equal(btSent[0].buzzer, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
